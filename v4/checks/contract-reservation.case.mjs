@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const contractDirectory = path.resolve(testDirectory, "../contracts");
 
-test("only the approved persistence and Cognito login contracts occupy the reserved contract area", async () => {
+test("only approved V4 contracts occupy the reserved contract area", async () => {
   const entries = await readdir(contractDirectory);
-  assert.deepEqual(entries.sort(), [".gitkeep", "cognito-login.mjs", "identity-session.mjs"]);
+  assert.deepEqual(entries.sort(), [".gitkeep", "cognito-login.mjs", "identity-session.mjs", "oauth.mjs", "oauth.openapi.json"]);
 });

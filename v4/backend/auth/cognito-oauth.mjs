@@ -1,0 +1,123 @@
+import { timingSafeEqual } from "node:crypto";
+import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
+import { DEV_COGNITO_LOGIN } from "../../contracts/cognito-login.mjs";
+import { hashOpaqueIdentifier } from "../../contracts/identity-session.mjs";
+
+const MAX_TOKEN_RESPONSE_BYTES = 32 * 1024;
+const CLOCK_SKEW_SECONDS = 5;
+
+async function readTokenResponse(response) {
+  if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    await response.body?.cancel();
+    throw new Error("Cognito token exchange rejected.");
+  }
+  const body = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await body.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_TOKEN_RESPONSE_BYTES) {
+        await body.cancel();
+        throw new Error("Cognito token response too large.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    body.releaseLock();
+  }
+  const value = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+  if (typeof value?.id_token !== "string" || value.id_token.length === 0) {
+    throw new Error("Cognito ID token missing.");
+  }
+  return value.id_token;
+}
+
+export function createCognitoOAuth({
+  userPoolId,
+  clientId,
+  managedLoginPrefix,
+  request = fetch,
+  now = () => new Date(),
+}) {
+  if (!/^us-west-2_[A-Za-z0-9]{1,45}$/.test(userPoolId ?? "")
+    || !/^[a-z0-9]{1,128}$/.test(clientId ?? "")
+    || !/^shelfstate-v4-dev-auth-\d{12}$/.test(managedLoginPrefix ?? "")) {
+    throw new TypeError("Explicit development Cognito provider binding is required.");
+  }
+
+  const domain = "https://" + managedLoginPrefix + ".auth.us-west-2.amazoncognito.com";
+  const issuer = "https://cognito-idp.us-west-2.amazonaws.com/" + userPoolId;
+  const keys = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks.json"), {
+    cacheMaxAge: 5 * 60 * 1000,
+    cooldownDuration: 5000,
+    timeoutDuration: 3000,
+    [customFetch]: request,
+  });
+
+  return Object.freeze({
+    authorizationUrl({ state, codeChallenge, nonce }) {
+      const url = new URL("/oauth2/authorize", domain);
+      url.search = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: DEV_COGNITO_LOGIN.callbackUrl,
+        response_type: "code",
+        scope: DEV_COGNITO_LOGIN.scopes.join(" "),
+        code_challenge_method: DEV_COGNITO_LOGIN.codeChallengeMethod,
+        code_challenge: codeChallenge,
+        state,
+        nonce,
+      });
+      return url.href;
+    },
+
+    async exchangeAndValidate({ code, transaction }) {
+      const response = await request(new URL("/oauth2/token", domain).href, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: clientId,
+          redirect_uri: DEV_COGNITO_LOGIN.callbackUrl,
+          code,
+          code_verifier: transaction.pkceVerifier,
+        }),
+      });
+      const idToken = await readTokenResponse(response);
+      const checkedAt = now();
+
+      const { payload } = await jwtVerify(idToken, keys, {
+        algorithms: ["RS256"],
+        issuer,
+        audience: clientId,
+        currentDate: checkedAt,
+        requiredClaims: ["iat", "exp", "sub", "nonce", "token_use"],
+      });
+
+      const checkedAtSeconds = Math.floor(checkedAt.getTime() / 1000);
+      const startedAtSeconds = Math.floor(Date.parse(transaction.createdAt) / 1000);
+      if (payload.aud !== clientId || payload.token_use !== "id"
+        || !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp)
+        || payload.iat < startedAtSeconds - CLOCK_SKEW_SECONDS
+        || payload.iat > checkedAtSeconds + CLOCK_SKEW_SECONDS || payload.exp <= payload.iat
+        || payload.exp <= Math.floor(now().getTime() / 1000)
+        || typeof payload.sub !== "string" || !/^[\x21-\x7e]{1,128}$/.test(payload.sub)
+        || typeof payload.email !== "string" || !/^[^\s\p{Cc}]{1,254}$/u.test(payload.email)
+        || typeof payload.nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(payload.nonce)
+        || !timingSafeEqual(Buffer.from(hashOpaqueIdentifier(payload.nonce), "hex"), Buffer.from(transaction.nonceHash, "hex"))) {
+        throw new Error("Cognito ID token does not match the login transaction.");
+      }
+
+      return Object.freeze({
+        issuer,
+        subject: payload.sub,
+        email: payload.email,
+        emailVerified: payload.email_verified === true,
+      });
+    },
+  });
+}

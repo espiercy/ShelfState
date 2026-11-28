@@ -349,12 +349,11 @@ export function parseAuthTransaction(item) {
       "itemType",
       "nonceHash",
       "pk",
-      "pkceVerifier",
       "returnPath",
       "stateHash",
       "status",
     ],
-    ["usedAt"],
+    ["pkceVerifier", "usedAt"],
   );
   assertContractHeader(item, ITEM_TYPES.AUTH_TRANSACTION, "AUTH_TRANSACTION#");
   const created = new Date(assertIsoTimestamp(item.createdAt, "createdAt")).getTime();
@@ -362,8 +361,11 @@ export function parseAuthTransaction(item) {
   if (expires <= created || expires - created > 10 * 60 * 1000) fail("Auth transaction expiry ordering is invalid.");
   for (const field of ["browserBindingHash", "nonceHash", "stateHash"]) assertDigest(item[field], field);
   if (item.pk !== `AUTH_TRANSACTION#${item.stateHash}`) fail("Auth transaction key does not match stateHash.");
-  assertString(item.pkceVerifier, "pkceVerifier", 43, 128);
-  if (!BASE64URL_PATTERN.test(item.pkceVerifier)) fail("pkceVerifier must be base64url text.");
+  // Older USED records still carry a verifier. New consumption removes it.
+  if (item.status === "PENDING" || Object.hasOwn(item, "pkceVerifier")) {
+    assertString(item.pkceVerifier, "pkceVerifier", 43, 128);
+    if (!BASE64URL_PATTERN.test(item.pkceVerifier)) fail("pkceVerifier must be base64url text.");
+  }
   assertString(item.returnPath, "returnPath", 1, 256);
   if (!item.returnPath.startsWith("/") || item.returnPath.startsWith("//") || item.returnPath.includes("://")) {
     fail("returnPath must be an application-relative path.");
@@ -387,5 +389,7 @@ export function isAuthTransactionValid(transaction, now = new Date()) {
   const item = parseAuthTransaction(transaction);
   const nowMillis = now instanceof Date ? now.getTime() : Number.NaN;
   if (!Number.isFinite(nowMillis)) fail("now must be a valid Date.");
-  return item.status === "PENDING" && nowMillis < new Date(item.expiresAt).getTime();
+  return item.status === "PENDING"
+    && nowMillis >= new Date(item.createdAt).getTime()
+    && nowMillis < new Date(item.expiresAt).getTime();
 }

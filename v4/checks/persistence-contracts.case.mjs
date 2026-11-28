@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createMemoryPort } from "./support/persistence-memory.mjs";
 import {
   createAccount,
   createAuthTransaction,
@@ -29,55 +30,6 @@ const CREATED_AT = "2026-11-21T20:00:00.000Z";
 const IDLE_EXPIRES_AT = "2026-11-28T20:00:00.000Z";
 const ABSOLUTE_EXPIRES_AT = "2026-12-21T20:00:00.000Z";
 const AUTH_EXPIRES_AT = "2026-11-21T20:10:00.000Z";
-
-function conditionalFailure() {
-  const error = new Error("condition failed");
-  error.name = "ConditionalCheckFailedException";
-  return error;
-}
-
-function createMemoryPort() {
-  const items = new Map();
-  const calls = [];
-  const compoundKey = (tableName, pk) => `${tableName}\u0000${pk}`;
-
-  return {
-    calls,
-    async execute(operation, input) {
-      calls.push(structuredClone({ input, operation }));
-      const key = compoundKey(input.TableName, input.Key?.pk ?? input.Item?.pk);
-      if (operation === "PutItem") {
-        if (items.has(key)) throw conditionalFailure();
-        items.set(key, structuredClone(input.Item));
-        return {};
-      }
-      if (operation === "GetItem") {
-        const item = items.get(key);
-        return item === undefined ? {} : { Item: structuredClone(item) };
-      }
-      if (operation === "DeleteItem") {
-        items.delete(key);
-        return {};
-      }
-      if (operation === "UpdateItem") {
-        const item = items.get(key);
-        if (
-          !item ||
-          item.status !== input.ExpressionAttributeValues[":pending"] ||
-          item.expiresAt <= input.ExpressionAttributeValues[":now"]
-        ) {
-          throw conditionalFailure();
-        }
-        item.status = input.ExpressionAttributeValues[":used"];
-        item.usedAt = input.ExpressionAttributeValues[":usedAt"];
-        items.set(key, item);
-        return { Attributes: structuredClone(item) };
-      }
-      throw new Error(`Unsupported simulated operation: ${operation}`);
-    },
-    items,
-  };
-}
 
 function fixture() {
   const sessionIdentifier = generateOpaqueIdentifier();
@@ -162,6 +114,7 @@ test("expiry is application-enforced at the exact boundary while TTL remains cle
   );
   assert.equal(isAuthTransactionValid(value.authTransaction, new Date("2026-11-21T20:09:59.999Z")), true);
   assert.equal(isAuthTransactionValid(value.authTransaction, new Date(AUTH_EXPIRES_AT)), false);
+  assert.equal(isAuthTransactionValid(value.authTransaction, new Date("2026-11-21T19:59:59.999Z")), false);
 });
 
 test("session and auth lifetimes cannot exceed the approved bounds", () => {
@@ -270,6 +223,10 @@ test("create and auth consumption use conditional writes and reject replay", asy
     state: value.state,
   });
   assert.equal(consumed.status, "USED");
+  assert.equal(consumed.pkceVerifier, value.authTransaction.pkceVerifier);
+  const stored = [...memory.items.values()].find((item) => item.pk === consumed.pk);
+  assert.equal(Object.hasOwn(parseAuthTransaction(stored), "pkceVerifier"), false);
+  assert.equal(isAuthTransactionValid(consumed, new Date("2026-11-21T20:05:01.000Z")), false);
   await assert.rejects(
     session.consumeAuthTransaction({
       browserBinding: value.browserBinding,

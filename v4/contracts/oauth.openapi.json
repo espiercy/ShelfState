@@ -1,0 +1,304 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ShelfState V4 development OAuth routes",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://dev.shelfstate.codecorax.com"
+    }
+  ],
+  "paths": {
+    "/api/v1/auth/login": {
+      "get": {
+        "operationId": "beginDevelopmentLogin",
+        "summary": "Start a server-side Cognito authorization attempt",
+        "parameters": [
+          {
+            "name": "returnTo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "/"
+              ],
+              "default": "/"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Login transaction created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Approved Cognito authorization endpoint.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid login request",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "AUTH_FLOW_FAILED"
+                    },
+                    "message": {
+                      "const": "Unable to complete sign-in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Login initiation unavailable",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "AUTH_FLOW_FAILED"
+                    },
+                    "message": {
+                      "const": "Unable to complete sign-in."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/callback": {
+      "get": {
+        "operationId": "completeDevelopmentOAuthCallback",
+        "summary": "Complete the bound OAuth transaction",
+        "description": "Cognito supplies a code or an error. The valid identity result stays inside the backend.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Cognito identity validated",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Allowlisted development return path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Callback rejected",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "AUTH_FLOW_FAILED"
+                    },
+                    "message": {
+                      "const": "Unable to complete sign-in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OAuth runtime unavailable",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "AUTH_FLOW_FAILED"
+                    },
+                    "message": {
+                      "const": "Unable to complete sign-in."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -127,15 +127,17 @@ test("package metadata and lockfile pin only the authorized dependencies", async
   assert.equal(packageMetadata.engines.node, ">=24.11.0 <25");
   assert.equal(packageMetadata.engines.npm, "11.6.2");
   assert.deepEqual(packageMetadata.dependencies, {
+    "@aws-sdk/client-dynamodb": "3.1179.0",
+    "@aws-sdk/lib-dynamodb": "3.1179.0",
     "aws-cdk-lib": "2.273.0",
     constructs: "10.8.1",
+    jose: "6.2.18",
   });
   assert.deepEqual(packageMetadata.devDependencies, {
     "aws-cdk": "2.1141.0",
   });
   assert.equal(lockfile.lockfileVersion, 3);
-  assert.equal(lockfile.packages[""].dependencies["aws-cdk-lib"], "2.273.0");
-  assert.equal(lockfile.packages[""].dependencies.constructs, "10.8.1");
+  assert.deepEqual(lockfile.packages[""].dependencies, packageMetadata.dependencies);
   assert.equal(lockfile.packages[""].devDependencies["aws-cdk"], "2.1141.0");
 });
 

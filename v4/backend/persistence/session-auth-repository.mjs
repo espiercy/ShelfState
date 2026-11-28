@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import {
   authTransactionKey,
   hashOpaqueIdentifier,
@@ -67,40 +68,52 @@ export function createSessionAuthRepository({ execute, tableName }) {
   return Object.freeze({
     async consumeAuthTransaction({ browserBinding, now, state }) {
       assertNow(now);
+      const pk = authTransactionKey(state);
       const existing = await getStrong(
         execute,
         tableName,
-        authTransactionKey(state),
+        pk,
         parseAuthTransaction,
       );
-      if (!existing || !isAuthTransactionValid(existing, now)) {
+      if (!existing || existing.pk !== pk || !isAuthTransactionValid(existing, now)) {
         throw new ExpiredRecordError("Auth transaction is absent, expired, or already used.");
       }
-      if (existing.browserBindingHash !== hashOpaqueIdentifier(browserBinding)) {
+      const bindingHash = hashOpaqueIdentifier(browserBinding);
+      if (!timingSafeEqual(Buffer.from(existing.browserBindingHash, "hex"), Buffer.from(bindingHash, "hex"))) {
         throw new PersistenceConflictError("Auth transaction browser binding does not match.");
       }
 
       const usedAt = now.toISOString();
       try {
         const result = await execute("UpdateItem", {
-          ConditionExpression: "#status = :pending AND #expiresAt > :now",
+          ConditionExpression: "#status = :pending AND #expiresAt > :now AND #createdAt <= :now AND #binding = :binding",
           ExpressionAttributeNames: {
+            "#binding": "browserBindingHash",
+            "#createdAt": "createdAt",
             "#expiresAt": "expiresAt",
+            "#pkceVerifier": "pkceVerifier",
             "#status": "status",
             "#usedAt": "usedAt",
           },
           ExpressionAttributeValues: {
+            ":binding": bindingHash,
             ":now": usedAt,
             ":pending": "PENDING",
             ":used": "USED",
             ":usedAt": usedAt,
           },
-          Key: { pk: authTransactionKey(state) },
-          ReturnValues: "ALL_NEW",
+          Key: { pk },
+          ReturnValues: "ALL_OLD",
           TableName: tableName,
-          UpdateExpression: "SET #status = :used, #usedAt = :usedAt",
+          UpdateExpression: "SET #status = :used, #usedAt = :usedAt REMOVE #pkceVerifier",
         });
-        return parseAuthTransaction(result.Attributes);
+        // Only the successful conditional writer receives the pre-update verifier.
+        const claimed = parseAuthTransaction(result.Attributes);
+        if (claimed.pk !== pk || !isAuthTransactionValid(claimed, now)
+          || !timingSafeEqual(Buffer.from(claimed.browserBindingHash, "hex"), Buffer.from(bindingHash, "hex"))) {
+          throw new PersistenceConflictError("Auth transaction claim did not match.");
+        }
+        return parseAuthTransaction({ ...claimed, status: "USED", usedAt });
       } catch (error) {
         if (error?.name === "ConditionalCheckFailedException") {
           throw new PersistenceConflictError("Auth transaction was expired or consumed concurrently.");

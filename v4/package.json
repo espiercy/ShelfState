@@ -36,6 +36,6 @@
     "jose": "6.2.18"
   },
   "devDependencies": {
-    "aws-cdk": "2.1141.0"
+    "aws-cdk": "2.1149.0"
   }
 }

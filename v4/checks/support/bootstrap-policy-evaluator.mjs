@@ -9,7 +9,8 @@ const matches = (pattern, value) => new RegExp("^" + pattern.replace(/[.+^${}()|
 
 function conditionsMatch(conditions, context) {
   for (const [operator, entries] of Object.entries(conditions ?? {})) {
-    assert.ok(["StringEquals", "StringEqualsIfExists", "StringNotEquals", "StringLike", "ForAllValues:StringEquals", "ForAllValues:StringLike", "Null", "BoolIfExists"].includes(operator), `Unsupported condition ${operator}`);
+    assert.ok(["StringEquals", "StringEqualsIfExists", "StringNotEquals", "StringLike", "ForAllValues:StringEquals",
+      "ForAllValues:StringLike", "ForAnyValue:StringNotLike", "Null", "BoolIfExists"].includes(operator), `Unsupported condition ${operator}`);
     for (const [key, expected] of Object.entries(entries)) {
       const present = Object.hasOwn(context, key) && context[key] !== null;
       if (operator === "Null") {
@@ -31,6 +32,8 @@ function conditionsMatch(conditions, context) {
       const compare = operator.endsWith("Like") ? matches : (a, b) => a === b;
       if (operator.startsWith("ForAllValues:")) {
         if (!values.every(v => allowed.some(e => compare(e, v)))) return false;
+      } else if (operator === "ForAnyValue:StringNotLike") {
+        if (!values.some(v => allowed.every(e => !matches(e, v)))) return false;
       } else if (!values.some(v => allowed.some(e => compare(e, v)))) return false;
     }
   }

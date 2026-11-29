@@ -7,6 +7,7 @@ import { assertEdgeRoutingTemplate } from "../bootstrap/edge-routing-contract.mj
 import { assertEdgeWafTemplate } from "../bootstrap/edge-waf-contract.mjs";
 import { assertIdentitySessionTemplate } from "../bootstrap/identity-session-contract.mjs";
 import { assertDevCognitoLoginTemplate } from "../bootstrap/cognito-login-contract.mjs";
+import { assertOAuthApiTemplate } from "../bootstrap/oauth-api-contract.mjs";
 
 export const STATEFUL_POLICY_METADATA = "ShelfStateStatefulPolicy";
 
@@ -285,10 +286,10 @@ export function validateDevCognitoLoginAssembly(assembly, config) {
 
 // Local inspection ONLY. The normal foundation/release validator remains empty-
 // only. This entry point accepts just the selected API phase, never arbitrary stacks.
-export function validateLocalApiAssembly(assembly, config, phase) {
+export function validateLocalApiAssembly(assembly, config, phase, bindings) {
   assert.equal(config.environmentName, "dev");
   assert.match(config.accountId ?? "", /^\d{12}$/);
-  assert.ok(["api-parent", "api-children"].includes(phase));
+  assert.ok(["api-parent", "api-children", "oauth-api"].includes(phase));
   assert.equal(assembly.stacks.length, CAPABILITY_DEFINITIONS.length);
   const seen = new Set();
   for (const artifact of assembly.stacks) {
@@ -298,7 +299,8 @@ export function validateLocalApiAssembly(assembly, config, phase) {
     assert.equal(artifact.stackName, `shelfstate-v4-dev-${capability}`);
     assert.equal(artifact.environment.name, `aws://${config.accountId}/${config[definition.regionSource]}`);
     assert.equal(artifact.terminationProtection, false);
-    if (capability === "library-api") assertLibraryApiTemplate(artifact.template, config.accountId, phase);
+    if (capability === "library-api" && phase === "oauth-api") assertOAuthApiTemplate(artifact.template, bindings);
+    else if (capability === "library-api") assertLibraryApiTemplate(artifact.template, config.accountId, phase);
     else assertFoundationTemplate(artifact.template, "dev");
   }
 }

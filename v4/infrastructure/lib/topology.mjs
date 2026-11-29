@@ -10,6 +10,8 @@ import { assertEdgeRoutingBindings } from "../bootstrap/edge-routing-contract.mj
 import { addEdgeWaf } from "./edge-waf.mjs";
 import { addIdentitySessionPersistence } from "./identity-session.mjs";
 import { addDevCognitoLogin } from "./cognito-login.mjs";
+import { addOAuthApi } from "./oauth-api.mjs";
+import { AUTH_ACCOUNT, oauthCode } from "../bootstrap/oauth-api-model.mjs";
 
 import { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
 export { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
@@ -45,10 +47,13 @@ export function createEnvironmentTopology(app, config, options = {}) {
   }
   if (phase === "edge-static") assertStaticEdgeBindings(options.initializationBindings, config.accountId);
   else if (phase === "edge-routing") assertEdgeRoutingBindings(options.initializationBindings, config.accountId);
-  else assert.ok(!Object.hasOwn(options, "initializationBindings"), "External bindings belong only to explicit edge phases");
+  else if (phase === "oauth-api") {
+    assert.equal(config.accountId, AUTH_ACCOUNT);
+    oauthCode(options.initializationBindings);
+  } else assert.ok(!Object.hasOwn(options, "initializationBindings"), "External bindings require a supported phase");
   if (phase !== undefined) {
     assert.equal(config.environmentName, "dev", "Initialization resources are dev-only");
-    assert.ok(["api-parent", "api-children", "certificate", "edge-static", "edge-routing", "edge-waf"].includes(phase), "Unsupported initialization phase");
+    assert.ok(["api-parent", "api-children", "oauth-api", "certificate", "edge-static", "edge-routing", "edge-waf"].includes(phase), "Unsupported initialization phase");
     assert.match(config.accountId ?? "", /^\d{12}$/, "Explicit local account binding required; no AWS discovery");
     assert.equal(config.primaryRegion, "us-west-2");
     assert.equal(config.edgeCertificateRegion, "us-east-1");
@@ -86,11 +91,13 @@ export function createEnvironmentTopology(app, config, options = {}) {
     }
 
     stacks.set(definition.key, stack);
-    if (definition.key === "library-api" && ["api-parent", "api-children"].includes(phase)) {
+    if (definition.key === "library-api" && ["api-parent", "api-children", "oauth-api"].includes(phase)) {
+      const apiPhase = phase === "oauth-api" ? "api-children" : phase;
       stack.templateOptions.description = "ShelfState V4 dev library-api (WP-007 local preparation)";
       stack.templateOptions.metadata.ShelfState.WorkPackage = "WP-007";
-      stack.templateOptions.metadata.ShelfState.InitializationPhase = phase;
-      addLibraryApi(stack, config, phase);
+      stack.templateOptions.metadata.ShelfState.InitializationPhase = apiPhase;
+      const api = addLibraryApi(stack, config, apiPhase);
+      if (phase === "oauth-api") addOAuthApi(stack, api, options.initializationBindings);
     }
     if (definition.key === "edge-certificate" && phase === "certificate") {
       stack.templateOptions.description = "ShelfState V4 dev edge-certificate (WP-007 local preparation)";

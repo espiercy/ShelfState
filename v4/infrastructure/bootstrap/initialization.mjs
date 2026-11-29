@@ -1,8 +1,10 @@
 // Local proposal only: no SDK, credential discovery, network, or deployment path.
 import assert from "node:assert/strict";
 import { deploymentPolicy, REGIONS, QUALIFIER, westExecutionPolicy, eastExecutionPolicy, identitySessionExecutionStatements } from "./model.mjs";
-import { equal, object } from "../../scripts/release/schema.mjs";
+import { equal, hashObject, object } from "../../scripts/release/schema.mjs";
 import { COGNITO_LOGIN_ACTION_INVENTORY, cognitoLoginExecutionStatements } from "./cognito-login-authority.mjs";
+import { oauthApiExecutionStatements } from "./oauth-api-authority.mjs";
+import { AUTH_ACCOUNT, AUTH_STACK_ARN, AUTH_WEST_BASELINE } from "./oauth-api-model.mjs";
 import {
   COGNITO_LOGIN_TYPES, assertCognitoLoginPhysicalArn, assertCognitoLoginPoolArn, cognitoLoginDomainPrefix,
 } from "./cognito-login-contract.mjs";
@@ -14,6 +16,7 @@ export const PHASES = Object.freeze({
   "edge-waf": { region: "us-east-1", capability: "edge-waf" },
   "api-parent": { region: "us-west-2", capability: "library-api" },
   "api-children": { region: "us-west-2", capability: "library-api" },
+  "oauth-api": { region: "us-west-2", capability: "library-api" },
   certificate: { region: "us-east-1", capability: "edge-certificate" },
   "identity-session": { region: "us-west-2", capability: "identity-session" },
   "cognito-login": { region: "us-west-2", capability: "cognito-login" },
@@ -67,6 +70,7 @@ export const ACTION_INVENTORY = Object.freeze([
 
 export function target(account, phase) {
   assert.match(account, /^\d{12}$/); assert.ok(Object.hasOwn(PHASES, phase), "Unknown initialization phase");
+  if (phase === "oauth-api") assert.equal(account, AUTH_ACCOUNT, "WP-010 is bound to the accepted development account");
   const { region, capability } = PHASES[phase];
   const name = `shelfstate-v4-dev-${capability}`;
   return { account, phase, region, name, stackArn: `arn:aws:cloudformation:${region}:${account}:stack/${name}/*`,
@@ -87,6 +91,7 @@ function edgeRoutingWebAclArn(account, bindings) {
 export function generatedAuthority(account, phase, mode, bindings = {}) {
   const t = target(account, phase); assert.ok(["initialization", "steady"].includes(mode));
   if (phase === "cognito-login") return doc(cognitoLoginExecutionStatements(account, mode, bindings).flat());
+  if (phase === "oauth-api") return doc(oauthApiExecutionStatements(account, mode, bindings).flat());
   const initial = mode === "initialization", statements = [];
   if (phase === "identity-session") {
     const identityStatements = identitySessionExecutionStatements(account);
@@ -195,6 +200,17 @@ function identitySessionSteadyExecutionPolicies(account, bindings) {
 // never overlaid. Previously completed phases enter only as exact steady grants.
 export function executionPolicies(account, phase, mode, bindings, retainedPhases = []) {
   const t = target(account, phase);
+  if (phase === "oauth-api") {
+    assert.equal(retainedPhases.length, 0, "WP-010 retains the complete deployed west baseline");
+    const baseline = executionPolicies(account, "cognito-login", "steady", bindings);
+    equal(baseline.map(hashObject), AUTH_WEST_BASELINE, "WP-007–009 execution-policy baseline mismatch");
+    const additions = oauthApiExecutionStatements(account, mode, bindings);
+    return baseline.map((policy, index) => {
+      const composed = doc([...policy.Statement, ...additions[index]]);
+      assert.ok(JSON.stringify(composed).length <= 6144, "WP-010 composition exceeds the IAM managed-policy size limit");
+      return composed;
+    });
+  }
   if (phase === "cognito-login") {
     assert.ok(["initialization", "steady"].includes(mode), "Unsupported Cognito authority mode");
     assert.equal(retainedPhases.length, 0, "WP-009 always retains the complete deployed west baseline");
@@ -265,16 +281,19 @@ export function executionPolicies(account, phase, mode, bindings, retainedPhases
 export function callerWindowCap(account, phase, regionalRole, changeSetName, state, executionBinding) {
   const t = target(account, phase); assert.ok(REGIONS.includes(regionalRole));
   const cognitoPhase = phase === "cognito-login";
-  const prefix = cognitoPhase ? "wp009" : phase === "identity-session" ? "wp008" : "wp007";
+  const oauthPhase = phase === "oauth-api";
+  const bounded = cognitoPhase || oauthPhase;
+  const prefix = oauthPhase ? "wp010" : cognitoPhase ? "wp009" : phase === "identity-session" ? "wp008" : "wp007";
   assert.match(changeSetName, new RegExp(`^${prefix}-[a-f0-9]{64}$`));
   assert.ok(["prepare", "execute", "closed"].includes(state));
   if (regionalRole !== t.region || state === "closed") return doc([
     { Sid: "NoInitializationFromThisRole", Effect: "Deny", Action: ["cloudformation:*", "iam:PassRole"], Resource: "*" },
   ]);
-  let stackResource = t.stackArn;
-  if (cognitoPhase && state === "execute") {
-    object(executionBinding, ["stackArn", "changeSetId"], "Reviewed immutable WP-009 execution binding");
-    assertCognitoLoginPhysicalArn(executionBinding.stackArn, t.stackArn.slice(0, -1));
+  let stackResource = oauthPhase ? AUTH_STACK_ARN : t.stackArn;
+  if (bounded && state === "execute") {
+    object(executionBinding, ["stackArn", "changeSetId"], "Reviewed immutable execution binding");
+    if (oauthPhase) assert.equal(executionBinding.stackArn, AUTH_STACK_ARN);
+    else assertCognitoLoginPhysicalArn(executionBinding.stackArn, t.stackArn.slice(0, -1));
     assertCognitoLoginPhysicalArn(executionBinding.changeSetId,
       `arn:aws:cloudformation:${t.region}:${account}:changeSet/${changeSetName}/`);
     // CloudFormation authorizes ExecuteChangeSet using the stack ARN and name.
@@ -282,15 +301,15 @@ export function callerWindowCap(account, phase, regionalRole, changeSetName, sta
     stackResource = executionBinding.stackArn;
   }
   const base = deploymentPolicy(t.region, account);
-  const supportSids = ["ReadToolkitOutputs", "ReadBootstrapVersion", ...(!cognitoPhase ? ["ReadAssetBucketMetadata", "ReadRegionalAssets"] : [])];
+  const supportSids = ["ReadToolkitOutputs", "ReadBootstrapVersion", ...(!bounded ? ["ReadAssetBucketMetadata", "ReadRegionalAssets"] : [])];
   const support = base.Statement.filter(s => supportSids.includes(s.Sid));
   const tagActions = ["cloudformation:TagResource", "cloudformation:UntagResource"];
-  const termination = !cognitoPhase || state === "execute";
+  const termination = !oauthPhase && (!cognitoPhase || state === "execute");
   const actions = ["cloudformation:DescribeChangeSet", "cloudformation:DescribeStacks", "cloudformation:DescribeStackEvents", "cloudformation:DescribeStackResources", "cloudformation:GetTemplate", ...tagActions,
     ...(termination ? ["cloudformation:UpdateTerminationProtection"] : []), ...support.flatMap(s => s.Action)];
   const windowAction = state === "prepare" ? "cloudformation:CreateChangeSet" : "cloudformation:ExecuteChangeSet";
   const tagOperation = windowAction.split(":")[1];
-  const passRole = !cognitoPhase || state === "prepare";
+  const passRole = !bounded || state === "prepare";
   actions.push(windowAction);
   const cap = doc([
     { Sid: "OnlyWindowOperations", Effect: "Deny", NotAction: [...actions, ...(passRole ? ["iam:PassRole"] : [])], Resource: "*" },
@@ -299,7 +318,7 @@ export function callerWindowCap(account, phase, regionalRole, changeSetName, sta
     { Sid: "OnlyExecutionRole", Effect: "Deny", Action: ["iam:PassRole"], NotResource: [t.executionRole] },
     { Sid: "NoOtherChangeSetName", Effect: "Deny", Action: ["cloudformation:CreateChangeSet", "cloudformation:ExecuteChangeSet"], Resource: "*",
       Condition: { StringNotEquals: { "cloudformation:ChangeSetName": changeSetName } } },
-    ...(cognitoPhase ? [{ Sid: "NoStandaloneStackTagging", Effect: "Deny", Action: tagActions, Resource: "*",
+    ...(bounded ? [{ Sid: "NoStandaloneStackTagging", Effect: "Deny", Action: tagActions, Resource: "*",
       Condition: { StringNotEquals: { "cloudformation:CreateAction": tagOperation } } }] : []),
   ]);
   // Existing allow is replaced as well, to enforce exact request conditions.
@@ -307,15 +326,17 @@ export function callerWindowCap(account, phase, regionalRole, changeSetName, sta
   const reads = base.Statement.filter(s => s.Sid === "ReadDevStacks").map(s => ({ ...s, Resource: [stackResource] }));
   const conditions = { StringEquals: { "cloudformation:ChangeSetName": changeSetName, ...(state === "prepare" ? { "cloudformation:RoleArn": t.executionRole } : {}) },
     Null: { "cloudformation:ChangeSetName": "false", ...(state === "prepare" ? { "cloudformation:RoleArn": "false" } : {}) } };
-  if (cognitoPhase && state === "prepare") {
-    conditions["ForAllValues:StringEquals"] = { "cloudformation:ResourceTypes": Object.values(COGNITO_LOGIN_TYPES) };
+  if (bounded && state === "prepare") {
     conditions.BoolIfExists = { "cloudformation:DisableValidation": "false" };
-    Object.assign(conditions.Null, { "cloudformation:ResourceTypes": "false", "cloudformation:ImportResourceTypes": "true", "cloudformation:TemplateUrl": "true", "aws:TagKeys": "true" });
+    Object.assign(conditions.Null, { "cloudformation:ResourceTypes": oauthPhase ? "true" : "false",
+      "cloudformation:ImportResourceTypes": "true", "cloudformation:TemplateUrl": "true", "aws:TagKeys": "true" });
+    if (cognitoPhase) conditions["ForAllValues:StringEquals"] = { "cloudformation:ResourceTypes": Object.values(COGNITO_LOGIN_TYPES) };
+    if (oauthPhase) conditions.Null["cloudformation:StackPolicyUrl"] = "true";
   }
   return doc([...cap.Statement, ...reads, ...support,
     allow("OneReviewedChangeSet", [windowAction], [stackResource], conditions),
-    allow("InspectChangeSet", ["cloudformation:DescribeChangeSet"], [stackResource], cognitoPhase ? { StringEquals: { "cloudformation:ChangeSetName": changeSetName } } : undefined),
-    allow("ExactStackTags", tagActions, [stackResource], cognitoPhase ? { StringEquals: { "cloudformation:CreateAction": tagOperation } } : undefined),
+    allow("InspectChangeSet", ["cloudformation:DescribeChangeSet"], [stackResource], bounded ? { StringEquals: { "cloudformation:ChangeSetName": changeSetName } } : undefined),
+    allow("ExactStackTags", tagActions, [stackResource], bounded ? { StringEquals: { "cloudformation:CreateAction": tagOperation } } : undefined),
     ...(termination ? [allow("ExactTerminationProtection", ["cloudformation:UpdateTerminationProtection"], [stackResource])] : []),
     ...base.Statement.filter(s => passRole && s.Sid === "PassRegionalExecutionRole"),
   ]);
@@ -331,6 +352,7 @@ export function closureDecision(status, phase) {
 }
 
 export function assertClosure(evidence, expectedResources, phase, account) {
+  assert.notEqual(phase, "oauth-api", "WP-010 requires validateOAuthApiClosure");
   object(evidence, ["status", "resources", "narrowedPolicyMatches", "effectiveReadbackMatches", "otherWindowOpen"]);
   assert.equal(closureDecision(evidence.status, phase), "VERIFY_COMPLETE_ID_MAP_THEN_NARROW_AND_READ_BACK", "Not terminal successful initialization");
   equal(evidence.resources, expectedResources, "Complete independently verified physical map required");

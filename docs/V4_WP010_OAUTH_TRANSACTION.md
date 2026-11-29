@@ -37,32 +37,186 @@ stay out of responses and logs. The internal result projects issuer,
 subject, email and verification status for later provisioning. Neither
 subject nor email confers ShelfState ownership.
 
-## Separately authorized deployment and live acceptance
+## Development deployment
 
-- Package the pinned Node.js 24 runtime dependencies and
-  `backend/auth/handler.handler` in a development Lambda. Configure the
-  accepted Cognito pool, public app-client ID, and Managed Login prefix via
-  `SHELFSTATE_COGNITO_USER_POOL_ID`, `SHELFSTATE_COGNITO_CLIENT_ID`, and
-  `SHELFSTATE_COGNITO_MANAGED_LOGIN_PREFIX`. Set
-  `SHELFSTATE_SESSION_AUTH_TABLE` to the existing development session-auth table.
-- Add the two exact HTTP API GET routes and one payload-format 2.0 Lambda
-  integration. Scope the Lambda invoke permission to those routes. Preserve
-  the health integration. The existing uncached `/api/*` edge behavior
-  already forwards query strings and cookies.
-- Give the Lambda its own development execution role. Attach only the
-  existing WP-008 AuthTransaction data policy for DynamoDB
-  `GetItem`, `PutItem`, and `UpdateItem` on `AUTH_TRANSACTION#*`
-  keys of the exact session-auth table. Scope logging to its log group.
-  Keep request data, cookies and callback query strings out of edge, API,
-  and Lambda logs. Cognito token and JWKS endpoints use public HTTPS and
-  require no Cognito admin permissions.
-- After separate deployment authorization, use an approved synthetic
-  invitation on the actual development origin to verify the Cognito/DynamoDB
-  callback, cookie behavior, retries and racing callbacks,
-  expiry and tampering failures, and redacted telemetry. Verify the health
-  endpoint remains intact. Record the deployed artifact SHA and sanitized
-  evidence. Use the existing cost model and recheck request and retention
-  assumptions with live observations.
+The `oauth-api` CDK phase updates `shelfstate-v4-dev-library-api` in account
+`710058944513` and `us-west-2`. It uses the existing logical `Api` on
+`k5w1uhxlp4`. The two GET routes share a Lambda proxy integration with
+payload format 2.0 and a 15-second deadline. Each invoke permission names
+API Gateway, the exact source account, API, `$default` stage, GET method and
+route path. The template guard requires exact preservation of the WP-007
+template after removing the eight additions.
+
+| Logical ID | Development resource |
+|---|---|
+| `AuthFunction` | `shelfstate-v4-dev-auth`, Node.js 24 arm64, `backend/auth/handler.handler`, 256 MB, 15 seconds, reserved concurrency 2 |
+| `AuthRole` | Lambda-only trust, `shelfstate-v4-dev-auth-transaction-persistence` attachment, scoped log-stream writes, and independent `ShelfStateV4DevAuthBoundary` |
+| `AuthLogGroup` | `/aws/lambda/shelfstate-v4-dev-auth`, seven days, JSON, Lambda application FATAL and system WARN |
+| `AuthIntegration` | `AWS_PROXY`, Lambda invoke via POST to the auth function |
+| `AuthLoginRoute`, `AuthCallbackRoute` | `GET /api/v1/auth/login`, `GET /api/v1/auth/callback` |
+| `AuthLoginInvokePermission`, `AuthCallbackInvokePermission` | One route-scoped invoke grant per route, in place before the route auto-deploys |
+
+The function binds the accepted pool `us-west-2_CE9uHxYds`, public client
+`36kg1h1ervlsrqp0pt6silfduu`, Managed Login prefix
+`shelfstate-v4-dev-auth-710058944513`, and table
+`shelfstate-v4-dev-session-auth` in its four server-side environment variables.
+The role can use `GetItem`, `PutItem` and `UpdateItem` only on
+`AUTH_TRANSACTION#*` leading keys of that table. The independent boundary
+explicitly denies operations outside those data and log-stream grants, including
+missing or mismatched leading keys. Cognito token exchange and JWKS retrieval
+use public HTTPS. CloudFormation cannot administer the boundary or attach it
+as a managed data policy.
+
+### Packaging and synthesis
+
+Use the pinned V4 Node version and npm 11.6.2. From a clean V4 install
+(`npm ci`), run `node scripts/package-auth-lambda.mjs dist/wp010/auth-runtime.zip`.
+The archive includes the unchanged handler and its transitive source imports
+and the 32 locked runtime packages. It uses the platform ZIP tool and prints
+the digest of the exact ZIP bytes. Preserve that archive for review and
+publication. A new build needs its own digest and review.
+
+The established private CDK asset bucket
+`cdk-hnb659fds-assets-710058944513-us-west-2` receives the reviewed ZIP at
+`wp010/<sha256>.zip` under a separately authenticated publication. Bind the
+verified S3 object version and digest when synthesizing the existing CDK app.
+Set `SHELFSTATE_DEV_AWS_ACCOUNT_ID=710058944513`,
+`shelfstateEnvironment=dev`, `shelfstateInitializationPhase=oauth-api` and
+`shelfstateInitializationBindings={"sha256":"<zip digest>","versionId":"<S3 version ID>"}`
+as the account environment variable and CDK context. Set the context using
+`CDK_CONTEXT_JSON` with a JSON object value for
+`shelfstateInitializationBindings`. Run the existing local app directly
+with `node infrastructure/bin/app.mjs` and an isolated `CDK_OUTDIR`, as
+in the WP-007 offline synthesis checks. Select only the Library API template
+for the native CloudFormation change-set mechanism.
+
+### Public exposure, logging, and cost
+
+The accepted CloudFront behavior forwards query strings and cookies through
+the uncached `/api/*` path. The attached WAF rate rule evaluates 120 requests
+per IP over 60 seconds. The existing HTTP API stage applies a target rate
+of 1 request per second with burst 5 per route. The regional execute-api
+endpoint also serves the routes and uses the same API Gateway throttles
+independently of CloudFront WAF. Assess that residual public exposure before
+authorizing deployment. API Gateway throttling is best effort and the WAF
+rate rule applies per IP. Neither establishes a request or billing ceiling.
+Lambda's reserved concurrency, memory and timeout bound simultaneous compute.
+[API Gateway throttling](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-throttling.html)
+
+The accepted API stage has no access log destination. Require live readback
+that CloudFront standard and real-time logging, WAF logging and WAF sampled
+requests are disabled for this path. Include CloudWatch delivery sources for
+CloudFront standard logging v2 by the exact distribution ARN. The handler
+emits no request logs, catches provider and SDK errors,
+and returns generic errors. Verify the Lambda configuration, logging settings
+and sanitized telemetry during later acceptance. Application expiration and
+DynamoDB conditional writes still govern creation and single-use consumption.
+
+Using the personal scenario in [architecture §23.2](V4_ARCHITECTURE.md#232-approved-modeling-scenarios),
+allocating all 100,000 requests and 250,000 read and 100,000 write units to
+WP-010 yields about $0.38/month for HTTP API, Lambda Arm at 256 MB and 250 ms,
+DynamoDB requests, WAF inspection and one Cognito Plus MAU before free tiers,
+CloudFront traffic, CloudWatch Logs, and storage/backup. The already deployed
+WAF, Cognito and DynamoDB resources carry their existing costs. Real traffic,
+including rejected or distributed traffic, can generate material additional
+public request charges. Recheck Oregon rates, runtime duration, observed
+bytes and the full development run rate before separate authorization.
+[HTTP API](https://aws.amazon.com/api-gateway/pricing/)
+[Lambda](https://aws.amazon.com/lambda/pricing/)
+[DynamoDB](https://aws.amazon.com/dynamodb/pricing/)
+[WAF](https://aws.amazon.com/waf/pricing/)
+[Cognito](https://aws.amazon.com/cognito/pricing/)
+
+### AWS preparation, execution, and closeout
+
+1. Authenticate using the approved maintenance identity. Verify the exact
+   account, `us-west-2`, Library API stack ARN and attached execution role.
+   Verify the provider's original stack template, complete resource map,
+   exact health integration and routes, stage/throttling, and readback of
+   the edge forwarding and logging assumptions above. Verify WP-008 table
+   and policy and WP-009 pool, client and prefix bindings. Confirm the three
+   named auth resources are absent, both caller windows are CLOSED, there is
+   no overlapping stack change, and regional deployment-role isolation still
+   holds. Independently bind the installed West v12, WestEdge v11 and East
+   v6 policy documents.
+2. Obtain separate authorization to publish and verify the exact ZIP version,
+   install `oauthRuntimeBoundary()` under independent maintenance ownership,
+   and install only the candidate initialization versions of the two West
+   execution policies. Verify bucket ownership, versioning, asset bytes and
+   current policy documents. Authenticate `GetObject` for the exact
+   published version and match its SHA-256 to the reviewed clean-install
+   artifact before opening any window. Reconcile the CloudFormation provider
+   permissions and check effective IAM.
+3. Keep East CLOSED. Authenticate and digest-pin the preflight evidence and
+   use `validateOAuthApiPreparation` to project a single inline
+   `CreateChangeSet` UPDATE request. Use the exact physical stack ARN,
+   `wp010-<template digest>`, existing execution role, previous bootstrap
+   parameter, and normal rollback. Named IAM requires
+   `CAPABILITY_NAMED_IAM`. AWS prohibits sending `ResourceTypes` in the
+   same request, so the positive template and complete addition-only
+   change-set reviews enforce the type allowlist. The prepare caller cannot
+   execute the proposal.
+   [CloudFormation CreateChangeSet](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_CreateChangeSet.html)
+4. Close preparation. Authenticate and inspect all change-set pages and the
+   AWS-stored original template. Pin the recorded request, exact eight Add
+   changes, resolved bootstrap value, status, caller closure, and full
+   immutable change-set ID with `validateOAuthApiReview`. Reject any previous
+   resource change, replacement, import, or unchecked change. Have the
+   authorized reviewer approve that ID for execution. The execute window
+   cannot create a replacement change set or pass a different role. Use
+   the reviewed execution request once with `DisableRollback: false`
+   and no retention override, then close caller authority.
+5. Wait for the stack to stabilize. Confirm prior resource IDs, AWS
+   configuration, exact new route/integration IDs, function code SHA-256,
+   concurrency, invoke grants, boundary, policy attachments, and both
+   caller windows. During initialization, API Gateway assigns integration
+   and route IDs and does not expose a route-key IAM condition. Only the
+   exact API child collections and their provisional read/rollback paths
+   are added. No competing updates are allowed in that window. Bind
+   steady permissions to the three authenticated child IDs and remove
+   the initialization grants. Verify installed hashes and effective
+   positive/negative permissions. Use `validateOAuthApiClosure` to check
+   the authenticated success record and policy binding. A completed rollback requires prior
+   resource/inventory readback and restoration of the accepted policy
+   defaults. Unexpected provider permissions or incomplete rollback
+   require explicit recovery review before another operation.
+
+The existing West and WestEdge statements retain their order and content,
+including AWS's already accepted exact WP-007, WP-008 and WP-009 grants.
+The existing regional template-asset read grant covers the ZIP. East v6
+stays at `58ecb5899b04ad3b855f90c4bb72ccff8cf460723a1ae32155def3583b2c5916`.
+The following use compact JSON character counts and canonical JSON SHA-256.
+
+| Phase | Partition | Characters of 6,144 | SHA-256 |
+|---|---|---:|---|
+| Initialization | West | 6017 | `a95d2f0a5d2281804f3419ef7f8e582b1aa873b9825e101b70773d7cbe52387c` |
+| Initialization | WestEdge | 6102 | `c490aaa6f1ae8a307a0c687c701fdce2de5b98b7679564d79dad236895b8e8f8` |
+| Example steady | West | 5924 | `64aa3a4da2f9931d64ee45518b86fadf320d6916e80667c541203933ca7393b5` |
+| Steady | WestEdge | 5627 | `4d3c92abc94c2e0928406f100e76b1825022f8945ca0edf5167e7dd08e3fff42` |
+
+Example steady West uses `a123456`, `b123456`, and `c123456` for the
+integration, login route, and callback route. Regenerate and verify the
+actual West document after authenticated readback.
+
+### Live acceptance
+
+Use one approved synthetic Cognito invitation and the actual development
+origin. Verify login initiation, the Secure/HttpOnly/SameSite browser binding,
+real DynamoDB transaction creation, PKCE S256, backend exchange,
+OIDC validation and atomic single-use consumption. Verify replay rejection,
+expiry, and missing or mismatched browser-binding failures. Inspect only
+redacted evidence for token or internal-identity exposure. Confirm no
+application account, application session, or session cookie is created.
+Verify the existing actual-domain health endpoint and V3 isolation.
+
+Carry forward WP-008's effective data-access proof through the real Lambda
+runtime principal. Verify allowed transaction Get/Put/Update and denied
+access to other families, the other table, Scan, Query, and unrelated
+services. For operations the deployed handler never attempts, use a
+separately authorized temporary Lambda probe with the same execution role
+and authenticated invocation only. Remove the probe, synthetic Cognito user,
+and test records under separately authorized maintenance. Retain sanitized
+evidence, exact operation IDs and the deployed ZIP digest.
 
 WP-011 owns account and identity-map provisioning. WP-012 owns durable
 sessions, refresh, and application logout.

@@ -21,4 +21,4 @@ else if (phase === "certificate") validateLocalCertificateAssembly(assembly, con
 else if (phase === "edge-static") validateLocalStaticEdgeAssembly(assembly, config, phase, bindings);
 else if (phase === "edge-routing") validateLocalEdgeRoutingAssembly(assembly, config, phase, bindings);
 else if (phase === "edge-waf") validateLocalEdgeWafAssembly(assembly, config, phase);
-else validateLocalApiAssembly(assembly, config, phase);
+else validateLocalApiAssembly(assembly, config, phase, bindings);

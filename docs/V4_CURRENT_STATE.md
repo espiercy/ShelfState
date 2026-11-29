@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated: 2026-11-28. **Evidence index only — not an authorization source.**
+Updated 2026-11-29. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -23,12 +23,13 @@ Detailed package rules remain in
 | Field | Current state |
 |---|---|
 | Active package | WP-010 — OAuth transaction and callback validation |
-| Repository state | Development login and callback handlers, single-use AuthTransaction consumption, and OIDC validation are implemented. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
-| AWS state | The accepted WP-009 deployment remains active. WP-010 is repository-only and awaits separately authorized deployment and live callback acceptance. |
+| Repository state | PR #45 implemented the development login and callback handlers, single-use AuthTransaction consumption, and OIDC validation. WP-010 also defines the local runtime ZIP, addition-only Library API update, and bounded deployment policy and evidence checks. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
+| AWS state | The accepted WP-009 deployment remains active. WP-010 awaits separately authorized development preparation, execution, and live callback acceptance. |
 
 ## Current handoff
 
-- The next AWS gate is separately authorized deployment of the WP-010
-  development auth Lambda, API routes and transaction-only runtime authority,
-  followed by live Cognito and DynamoDB callback verification.
+- The next AWS gate is authenticated development preflight and separate
+  authorization for the independent runtime boundary, versioned ZIP and
+  addition-only change set. Execution, closeout and live Cognito/DynamoDB
+  acceptance follow the [WP-010 deployment sequence](V4_WP010_OAUTH_TRANSACTION.md#aws-preparation-execution-and-closeout).
 - WP-011 owns account provisioning. WP-012 owns application sessions.

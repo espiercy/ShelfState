@@ -10,7 +10,7 @@ import { hashObject } from "../scripts/release/schema.mjs";
 const check = f => validateInitializationBundle(f.approval, f.pin, f.bundle);
 const join = (...policies) => ({ Version: "2012-10-17", Statement: policies.flatMap(p => p.Statement) });
 const name = `wp007-${"a".repeat(64)}`;
-const earlierPhases = Object.keys(PHASES).filter(phase => phase !== "cognito-login");
+const earlierPhases = Object.keys(PHASES).filter(phase => !["cognito-login", "oauth-api"].includes(phase));
 
 test("action classes distinguish rollback/update and preserve handler proof obligations", () => {
   assert.equal(ACTION_INVENTORY.length, 12);

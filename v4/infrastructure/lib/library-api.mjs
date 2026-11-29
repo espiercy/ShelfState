@@ -61,4 +61,5 @@ export function addLibraryApi(stack, config, phase) {
   }), "DefaultStage");
   stage.addResourceDependency(route);
   stage.addResourceDependency(permission);
+  return api;
 }

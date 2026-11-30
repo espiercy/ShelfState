@@ -185,6 +185,39 @@ test("runtime boundary permits startup decryption for the exact managed key and 
   }
 });
 
+test("runtime boundary permits table decryption only through DynamoDB for the exact table and account", () => {
+  const boundary = oauthRuntimeBoundary();
+  const dynamoKey = "arn:aws:kms:us-west-2:710058944513:key/bb9ab842-cdc6-41d7-97e0-cd108b8d14fd";
+  const lambdaKey = "arn:aws:kms:us-west-2:710058944513:key/733c67fd-8f34-489d-8927-909986e76955";
+  const viaService = "kms:ViaService";
+  const tableName = "kms:EncryptionContext:aws:dynamodb:tableName";
+  const subscriberId = "kms:EncryptionContext:aws:dynamodb:subscriberId";
+  const context = {
+    [viaService]: "dynamodb.us-west-2.amazonaws.com",
+    [tableName]: "shelfstate-v4-dev-session-auth",
+    [subscriberId]: "710058944513",
+  };
+  assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, context), "allow");
+  for (const [name, wrongValue] of [
+    [viaService, "dynamodb.us-east-1.amazonaws.com"],
+    [tableName, "shelfstate-v4-dev-identity-account"],
+    [subscriberId, "123456789012"],
+  ]) {
+    const incomplete = { ...context };
+    delete incomplete[name];
+    assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, incomplete), "explicitDeny", name);
+    assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, { ...context, [name]: wrongValue }), "explicitDeny", name);
+  }
+  assert.equal(decision(boundary, "kms:Decrypt", lambdaKey, context), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, {
+    "kms:EncryptionContext:aws:lambda:FunctionArn": AUTH_FUNCTION_ARN,
+  }), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", dynamoKey.replace(/[^/]+$/, "other"), context), "explicitDeny");
+  for (const action of ["Encrypt", "GenerateDataKey", "CreateGrant", "ReEncryptFrom", "DescribeKey"]) {
+    assert.equal(decision(boundary, `kms:${action}`, dynamoKey, context), "explicitDeny");
+  }
+});
+
 test("the KMS correction preserves every other statement in the accepted runtime boundary", () => {
   const prior = oauthRuntimeBoundary();
   prior.Statement = prior.Statement.filter(statement => statement.Action !== "kms:Decrypt");

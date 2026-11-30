@@ -50,6 +50,15 @@ const environmentDecrypt = {
   Resource: `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/733c67fd-8f34-489d-8927-909986e76955`,
 };
 const environmentContext = { "kms:EncryptionContext:aws:lambda:FunctionArn": AUTH_FUNCTION_ARN };
+const transactionTableDecrypt = {
+  Action: "kms:Decrypt",
+  Resource: `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/bb9ab842-cdc6-41d7-97e0-cd108b8d14fd`,
+};
+const transactionTableDecryptConditions = {
+  "kms:ViaService": `dynamodb.${AUTH_REGION}.amazonaws.com`,
+  "kms:EncryptionContext:aws:dynamodb:tableName": AUTH_TABLE,
+  "kms:EncryptionContext:aws:dynamodb:subscriberId": AUTH_ACCOUNT,
+};
 
 export function oauthLogWrites() {
   return { Version: "2012-10-17", Statement: [{ Effect: "Allow", ...structuredClone(logScope) }] };
@@ -71,10 +80,15 @@ export function oauthRuntimeBoundary() {
     { Effect: "Deny", Action: [...logScope.Action], NotResource: logScope.Resource },
     { Effect: "Deny", ...structuredClone(dataScope), Condition: { Null: { [leadingKeys]: "true" } } },
     { Effect: "Deny", ...structuredClone(dataScope), Condition: { "ForAnyValue:StringNotLike": { [leadingKeys]: key } } },
-    // The AWS-managed Lambda key policy grants the startup decrypt. Preserve
-    // explicit denials for every other key and for missing or different context.
+    // The AWS-managed key policies grant these decrypts. Bound each to its own
+    // key and request context, including DynamoDB's forward access session.
     { Effect: "Allow", ...environmentDecrypt, Condition: { StringEquals: { ...environmentContext } } },
-    { Effect: "Deny", Action: environmentDecrypt.Action, NotResource: environmentDecrypt.Resource },
+    { Effect: "Allow", ...transactionTableDecrypt, Condition: { StringEquals: { ...transactionTableDecryptConditions } } },
+    { Effect: "Deny", Action: "kms:Decrypt", NotResource: [environmentDecrypt.Resource, transactionTableDecrypt.Resource] },
     { Effect: "Deny", ...environmentDecrypt, Condition: { StringNotEquals: { ...environmentContext } } },
+    // Separate denies reject any individual missing or mismatched condition.
+    ...Object.entries(transactionTableDecryptConditions).map(([condition, value]) => ({
+      Effect: "Deny", ...transactionTableDecrypt, Condition: { StringNotEquals: { [condition]: value } },
+    })),
   ] };
 }

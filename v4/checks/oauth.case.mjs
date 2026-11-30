@@ -4,12 +4,17 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createAccountProvisioner } from "../backend/auth/account-provisioning.mjs";
 import { handler as lambdaHandler } from "../backend/auth/handler.mjs";
 import { createCognitoOAuth } from "../backend/auth/cognito-oauth.mjs";
 import { createOAuthHandlers } from "../backend/auth/oauth-handlers.mjs";
+import { createIdentityAccountRepository, PersistenceConflictError } from "../backend/persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
 import { DEV_COGNITO_LOGIN } from "../contracts/cognito-login.mjs";
-import { generateOpaqueIdentifier, hashOpaqueIdentifier, parseAuthTransaction } from "../contracts/identity-session.mjs";
+import {
+  createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashOpaqueIdentifier,
+  invitationKey, normalizeInvitationEmail, parseAuthTransaction, parseInvitation,
+} from "../contracts/identity-session.mjs";
 import { AUTH_BINDING_COOKIE, CALLBACK_PATH, LOGIN_PATH } from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
@@ -26,6 +31,11 @@ const NOW_SECONDS = CLOCK / 1000;
 const CODE = "synthetic-valid-code";
 const SUBJECT = "synthetic-cognito-subject";
 const EMAIL = "synthetic@example.invalid";
+const USER_ID = "11111111-1111-4111-8111-111111111111";
+const INVITATION_ID = "22222222-2222-4222-8222-222222222222";
+const ACCOUNT = Object.freeze({ userId: USER_ID, role: "USER", status: "ACTIVE", sessionVersion: 0 });
+const IDENTITY_TABLE = "shelfstate-v4-dev-identity-account";
+const timestamp = offset => new Date(CLOCK + offset).toISOString();
 
 const keyA = await generateKeyPair("RS256", { extractable: true });
 const keyB = await generateKeyPair("RS256", { extractable: true });
@@ -60,7 +70,7 @@ function assertFailure(reply, statusCode = 400) {
   });
 }
 
-function createFixture() {
+function createFixture({ resolveAccount = async () => ACCOUNT } = {}) {
   const memory = createMemoryPort();
   const state = {
     now: CLOCK,
@@ -124,6 +134,7 @@ function createFixture() {
       tableName: "auth-table",
     }),
     provider: createCognitoOAuth({ ...CONFIG, request, now: () => new Date(state.now) }),
+    resolveAccount,
     now: () => new Date(state.now),
   });
 
@@ -195,11 +206,12 @@ test("return paths are exact allowlist matches and no rejected initiation writes
   assert.equal(f.memory.calls.length, 0);
 });
 
-test("a validated callback hands off only identity and the HTTP response exposes only the fixed return redirect", async () => {
+test("a validated callback hands off identity and account internally and exposes only the fixed return redirect", async () => {
   const f = createFixture();
   const first = await f.start();
   assert.deepEqual(await f.complete(first.callback()), {
     externalIdentity: { issuer: ISSUER, subject: SUBJECT, email: EMAIL, emailVerified: true },
+    account: ACCOUNT,
     returnPath: "/",
   });
   assertFailure(await f.handler(first.callback()));
@@ -210,7 +222,7 @@ test("a validated callback hands off only identity and the HTTP response exposes
   assert.deepEqual(result.headers, { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", Location: "/" });
   assert.equal(result.body, "");
   assert.match(result.cookies[0], /Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
-  for (const value of [CODE, f.state.lastToken, SUBJECT, EMAIL, "synthetic-access", "synthetic-refresh"]) {
+  for (const value of [CODE, f.state.lastToken, SUBJECT, EMAIL, USER_ID, "synthetic-access", "synthetic-refresh"]) {
     assert.ok(!JSON.stringify(result).includes(value));
   }
   for (const item of f.memory.items.values()) {
@@ -367,6 +379,7 @@ test("terminal response handling doesn't log or serialize provider and persisten
 
   const unavailable = createOAuthHandlers({
     provider: createCognitoOAuth(CONFIG),
+    resolveAccount: async () => ACCOUNT,
     authTransactions: {
       async createAuthTransaction(item) { throw new Error(item.pkceVerifier); },
       async consumeAuthTransaction(input) { throw new Error(input.browserBinding); },
@@ -374,14 +387,23 @@ test("terminal response handling doesn't log or serialize provider and persisten
   });
   assertFailure(await unavailable.handler(event(LOGIN_PATH)), 503);
   assertFailure(await unavailable.handler(flow.callback()));
+
+  const provisionFailure = createFixture({ resolveAccount: async () => { throw new Error("private provisioning error"); } });
+  const inviteLogin = await provisionFailure.start();
+  assertFailure(await provisionFailure.handler(inviteLogin.callback()));
+  assert.equal([...provisionFailure.memory.items.values()][0].status, "USED");
+  assertFailure(await provisionFailure.handler(inviteLogin.callback()));
+  assert.deepEqual(provisionFailure.state.calls, ["token", "jwks"]);
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
-test("the AWS Lambda entry point uses only the existing transaction table and the two approved GET routes", async (t) => {
+test("the AWS Lambda uses the two approved GET routes and provisions only after verified OAuth", async (t) => {
   const f = createFixture();
   const fixedNow = Math.floor(Date.now() / 1000);
   f.state.claims = { iat: fixedNow, exp: fixedNow + 300 };
-  const commands = { GetCommand: "GetItem", PutCommand: "PutItem", UpdateCommand: "UpdateItem" };
+  const commands = {
+    GetCommand: "GetItem", PutCommand: "PutItem", UpdateCommand: "UpdateItem", TransactWriteCommand: "TransactWriteItems",
+  };
   t.mock.method(DynamoDBDocumentClient.prototype, "send", (command) =>
     f.memory.execute(commands[command.constructor.name], command.input));
   t.mock.method(globalThis, "fetch", f.request);
@@ -390,6 +412,7 @@ test("the AWS Lambda entry point uses only the existing transaction table and th
     SHELFSTATE_COGNITO_CLIENT_ID: CONFIG.clientId,
     SHELFSTATE_COGNITO_MANAGED_LOGIN_PREFIX: CONFIG.managedLoginPrefix,
     SHELFSTATE_SESSION_AUTH_TABLE: "shelfstate-v4-dev-session-auth",
+    SHELFSTATE_IDENTITY_ACCOUNT_TABLE: IDENTITY_TABLE,
   };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -406,22 +429,238 @@ test("the AWS Lambda entry point uses only the existing transaction table and th
     assert.deepEqual(f.memory.calls, []);
     assert.deepEqual(f.state.calls, []);
     assert.equal((await lambdaHandler(event("/api/v1/health"))).statusCode, 404);
+    const invitation = createInvitation({
+      email: EMAIL, invitationId: INVITATION_ID,
+      createdAt: new Date(Date.now() - 10000).toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString(),
+    });
+    await f.memory.execute("PutItem", { Item: invitation, TableName: IDENTITY_TABLE });
+    f.memory.calls.length = 0;
     const start = await lambdaHandler(event(LOGIN_PATH));
     assert.equal(start.statusCode, 303);
+    assert.equal(f.memory.calls.length, 1);
     const url = new URL(start.headers.Location);
     f.state.grant = { challenge: url.searchParams.get("code_challenge"), nonce: url.searchParams.get("nonce") };
     const query = new URLSearchParams({ code: CODE, state: url.searchParams.get("state") }).toString();
     const finished = await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]]));
     assert.equal(finished.statusCode, 303);
-    assert.ok(f.memory.calls.every(({ input }) => input.TableName === env.SHELFSTATE_SESSION_AUTH_TABLE));
-    assert.deepEqual(f.memory.calls.map(({ operation }) => operation), ["PutItem", "GetItem", "UpdateItem"]);
-    assert.ok(f.memory.calls.every(({ input }) => (input.Key?.pk ?? input.Item.pk).startsWith("AUTH_TRANSACTION#")));
+    assert.equal(finished.body, "");
+    assert.deepEqual(finished.cookies, [AUTH_BINDING_COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"]);
+    assert.deepEqual(f.memory.calls.map(({ operation }) => operation), [
+      "PutItem", "GetItem", "UpdateItem", "GetItem", "GetItem", "TransactWriteItems", "GetItem", "GetItem",
+    ]);
+    assert.ok(f.memory.calls.slice(0, 3).every(({ input }) => input.TableName === env.SHELFSTATE_SESSION_AUTH_TABLE
+      && (input.Key?.pk ?? input.Item.pk).startsWith("AUTH_TRANSACTION#")));
+    const provision = f.memory.calls[5].input.TransactItems;
+    assert.deepEqual(provision.map(part => Object.values(part)[0].TableName), Array(3).fill(IDENTITY_TABLE));
+    assert.equal(provision[0].Put.Item.role, "USER");
+    assert.equal(provision[1].Put.Item.userId, provision[0].Put.Item.userId);
+    assert.equal(provision[2].Update.Key.pk, invitation.pk);
+    assert.ok(!JSON.stringify(finished).includes(provision[0].Put.Item.userId));
+    assert.ok(![...f.memory.items.values()].some(item => item.itemType === "Session"));
+    assertFailure(await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]])));
+    assert.equal(f.memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   }
+});
+
+async function validatedIdentity(claims = {}) {
+  const fixture = createFixture();
+  fixture.state.claims = claims;
+  const flow = await fixture.start();
+  return (await fixture.complete(flow.callback())).externalIdentity;
+}
+
+function accountFixture() {
+  const memory = createMemoryPort();
+  const repository = createIdentityAccountRepository({ execute: memory.execute, tableName: IDENTITY_TABLE });
+  const resolve = createAccountProvisioner({ repository, issuer: ISSUER, now: () => new Date(CLOCK) });
+  const seed = async Item => memory.execute("PutItem", { Item, TableName: IDENTITY_TABLE });
+  const count = type => [...memory.items.values()].filter(item => item.itemType === type).length;
+  const transactions = () => memory.calls.filter(({ operation }) => operation === "TransactWriteItems");
+  return { memory, repository, resolve, seed, count, transactions };
+}
+
+function invitation(overrides = {}) {
+  return createInvitation({
+    email: EMAIL, invitationId: INVITATION_ID, createdAt: timestamp(-60000), expiresAt: timestamp(60000), ...overrides,
+  });
+}
+
+test("WP-011 verifies the issuing provider and creates one server-owned USER from a normalized invitation", async () => {
+  const f = accountFixture();
+  const fixtureInvite = invitation({ email: " SYNTHETIC@EXAMPLE.INVALID " });
+  await f.seed(fixtureInvite);
+  const identity = await validatedIdentity({ email: "Synthetic@EXAMPLE.INVALID", role: "ADMIN", userId: USER_ID });
+  await assert.rejects(f.resolve({ ...identity, role: "ADMIN", userId: USER_ID }), /Unable to resolve account/);
+  await assert.rejects(createAccountProvisioner({
+    repository: f.repository, issuer: ISSUER.replace("TestPool", "OtherPool"),
+  })(identity), /Unable to resolve account/);
+  const account = await f.resolve(identity);
+  assert.notEqual(account.userId, USER_ID);
+  assert.match(account.userId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(account, { userId: account.userId, role: "USER", status: "ACTIVE", sessionVersion: 0 });
+  assert.equal((await f.repository.getIdentityMap(SUBJECT)).issuer, ISSUER);
+  assert.equal((await f.repository.getAccount(account.userId)).createdAt, timestamp(0));
+  const used = await f.repository.getInvitation(EMAIL);
+  assert.deepEqual(used, {
+    ...fixtureInvite, status: "CONSUMED", consumedAt: timestamp(0), consumedBy: account.userId,
+  });
+  assert.ok(!JSON.stringify([...f.memory.items.values()]).toLowerCase().includes(EMAIL));
+  assert.equal(f.transactions().length, 1);
+  const [{ Put: user }, { Put: map }, { Update: consume }] = f.transactions()[0].input.TransactItems;
+  assert.equal(user.ConditionExpression, "attribute_not_exists(#pk)");
+  assert.equal(map.ConditionExpression, "attribute_not_exists(#pk)");
+  assert.equal(consume.ConditionExpression, "#type = :type AND #version = :version AND #id = :id AND #email = :email"
+    + " AND #status = :pending AND #created = :issued AND #expiry = :expiry AND #created <= :now AND #expiry > :now");
+  assert.equal(consume.UpdateExpression, "SET #status = :consumed, #consumedAt = :now, #consumedBy = :user");
+  assert.ok(f.memory.calls.filter(x => x.operation === "GetItem").every(({ input }) => input.ConsistentRead === true));
+});
+
+test("WP-011 repeated and concurrent provisioning converges on one authoritative mapping", async () => {
+  const f = accountFixture();
+  await f.seed(invitation());
+  const identity = await validatedIdentity();
+  const [first, racing] = await Promise.all([f.resolve(identity), f.resolve(identity)]);
+  assert.deepEqual(first, racing);
+  assert.deepEqual(await f.resolve(identity), first);
+  assert.equal(f.transactions().length, 2);
+  assert.equal(f.count("Account"), 1);
+  assert.equal(f.count("IdentityMap"), 1);
+  assert.equal((await f.repository.getInvitation(EMAIL)).consumedBy, first.userId);
+  const returning = await validatedIdentity({ email: "changed@example.invalid", email_verified: false, role: "ADMIN" });
+  assert.deepEqual(await f.resolve(returning), first);
+  assert.equal(f.transactions().length, 2);
+});
+
+test("WP-011 a different subject cannot claim a shared invitation or inherit an earlier account", async () => {
+  const f = accountFixture();
+  await f.seed(invitation());
+  const first = await validatedIdentity();
+  const second = await validatedIdentity({ sub: "second-cognito-subject" });
+  const race = await Promise.allSettled([f.resolve(first), f.resolve(second)]);
+  assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(race.filter(result => result.status === "rejected").length, 1);
+  const winnerIndex = race.findIndex(result => result.status === "fulfilled");
+  const lost = [first, second][1 - winnerIndex];
+  const original = race[winnerIndex].value;
+  assert.equal(f.count("Account"), 1);
+  assert.equal(await f.repository.getIdentityMap(lost.subject), undefined);
+  await assert.rejects(f.resolve(lost), /Unable to resolve account/);
+
+  // A later, separately approved invitation can create a distinct account.
+  await f.memory.execute("DeleteItem", { Key: { pk: invitationKey(EMAIL) }, TableName: IDENTITY_TABLE });
+  await f.seed(invitation({ invitationId: "33333333-3333-4333-8333-333333333333" }));
+  const later = await f.resolve(lost);
+  assert.notEqual(later.userId, original.userId);
+  assert.equal(f.count("Account"), 2);
+});
+
+test("WP-011 missing, expired, revoked, consumed and unverified invitations produce no account writes", async () => {
+  const identity = await validatedIdentity();
+  const unverified = await validatedIdentity({ email_verified: "true" });
+  const invalid = await validatedIdentity({ email: "bad@@example.invalid" });
+  assert.equal(normalizeInvitationEmail(" User.Name+Demo@Example.Invalid "), "user.name+demo@example.invalid");
+  assert.notEqual(invitationKey("user+demo@example.invalid"), invitationKey("user@example.invalid"));
+  assert.notEqual(invitationKey("user.name@example.invalid"), invitationKey("username@example.invalid"));
+  const cases = [
+    [undefined, identity],
+    [invitation({ expiresAt: timestamp(0) }), identity],
+    [invitation({ createdAt: timestamp(1) }), identity],
+    [{ ...invitation(), status: "REVOKED", revokedAt: timestamp(-1) }, identity],
+    [{ ...invitation(), status: "CONSUMED", consumedAt: timestamp(-1), consumedBy: USER_ID }, identity],
+    [invitation(), unverified],
+    [invitation(), invalid],
+  ];
+  for (const [invite, candidate] of cases) {
+    const f = accountFixture();
+    if (invite) await f.seed(invite);
+    await assert.rejects(f.resolve(candidate));
+    assert.equal(f.transactions().length, 0);
+    assert.equal(f.count("IdentityMap") + f.count("Account"), 0);
+    if (invite) assert.deepEqual(await f.repository.getInvitation(EMAIL), invite);
+  }
+});
+
+test("WP-011 rejects disabled, pending-deletion, retired, dangling and issuer-less mappings without re-provisioning", async () => {
+  const identity = await validatedIdentity();
+  const activeMap = createIdentityMap({ createdAt: timestamp(-10), issuer: ISSUER, subject: SUBJECT, userId: USER_ID });
+  const { userId: oldUserId, ...retired } = activeMap;
+  const cases = [
+    [activeMap, { status: "DISABLED" }],
+    [activeMap, { status: "PENDING_DELETION" }],
+    [activeMap, undefined],
+    [{ ...retired, status: "RETIRED", retiredAt: timestamp(0) }, undefined],
+    [createIdentityMap({ createdAt: timestamp(-10), subject: SUBJECT, userId: oldUserId }), {}],
+    [{ ...activeMap, issuer: ISSUER.replace("TestPool", "OtherPool") }, {}],
+  ];
+  for (const [map, fields] of cases) {
+    const f = accountFixture();
+    await f.seed(invitation());
+    await f.seed(map);
+    if (fields) await f.seed(createAccount({ createdAt: timestamp(-10), userId: USER_ID, ...fields }));
+    f.memory.calls.length = 0;
+    await assert.rejects(f.resolve(identity), /Unable to resolve account/);
+    assert.ok(!f.memory.calls.some(({ input }) => input.Key?.pk.startsWith("INVITATION#")));
+    assert.equal(f.transactions().length, 0);
+  }
+  const existing = accountFixture();
+  await existing.seed(activeMap);
+  await existing.seed({ ...createAccount({ createdAt: timestamp(-10), userId: USER_ID, role: "ADMIN" }), sessionVersion: 8 });
+  assert.deepEqual(await existing.resolve(identity), { userId: USER_ID, role: "ADMIN", status: "ACTIVE", sessionVersion: 8 });
+});
+
+test("WP-011 failed invitation or account conditions roll back all three transaction members", async () => {
+  const account = createAccount({ createdAt: timestamp(0), userId: USER_ID });
+  const identityMap = createIdentityMap({ createdAt: timestamp(0), issuer: ISSUER, subject: SUBJECT, userId: USER_ID });
+  const staleInvitation = invitation();
+  const changed = accountFixture();
+  await changed.seed(parseInvitation({ ...staleInvitation, status: "REVOKED", revokedAt: timestamp(-1) }));
+  await assert.rejects(changed.repository.provisionInvitedAccount({ account, identityMap, invitation: staleInvitation }), PersistenceConflictError);
+  assert.equal(await changed.repository.getIdentityMap(SUBJECT), undefined);
+  assert.equal(await changed.repository.getAccount(USER_ID), undefined);
+  assert.equal((await changed.repository.getInvitation(EMAIL)).status, "REVOKED");
+
+  const collision = accountFixture();
+  await collision.seed(staleInvitation);
+  await collision.repository.createAccount(account);
+  await assert.rejects(collision.repository.provisionInvitedAccount({ account, identityMap, invitation: staleInvitation }), PersistenceConflictError);
+  assert.equal(await collision.repository.getIdentityMap(SUBJECT), undefined);
+  assert.deepEqual(await collision.repository.getAccount(USER_ID), account);
+  assert.deepEqual(await collision.repository.getInvitation(EMAIL), staleInvitation);
+});
+
+test("WP-011 recovers the committed account after a transaction conflict and a lost success response", async () => {
+  const f = accountFixture();
+  await f.seed(invitation());
+  const submitted = [];
+  const repository = createIdentityAccountRepository({
+    tableName: IDENTITY_TABLE,
+    async execute(operation, input) {
+      if (operation !== "TransactWriteItems") return f.memory.execute(operation, input);
+      submitted.push(input);
+      if (submitted.length === 1) {
+        throw Object.assign(new Error("busy"), {
+          name: "TransactionCanceledException", CancellationReasons: [{ Code: "TransactionConflict" }],
+        });
+      }
+      await f.memory.execute(operation, input);
+      throw new Error("connection lost after commit");
+    },
+  });
+  const identity = await validatedIdentity();
+  const resolve = createAccountProvisioner({ repository, issuer: ISSUER, now: () => new Date(CLOCK) });
+  await assert.rejects(resolve(identity), /connection lost after commit/);
+  const recovered = await resolve(identity);
+  assert.equal(recovered.userId, submitted[0].TransactItems[0].Put.Item.userId);
+  assert.equal(recovered.userId, (await repository.getInvitation(EMAIL)).consumedBy);
+  assert.equal(submitted.length, 2);
+  assert.notEqual(submitted[0].ClientRequestToken, submitted[1].ClientRequestToken);
+  assert.equal(f.count("Account"), 1);
+  assert.equal(f.count("IdentityMap"), 1);
 });
 
 test("the OpenAPI fragment describes only the two provider-facing routes and exposes no identity schema", async () => {

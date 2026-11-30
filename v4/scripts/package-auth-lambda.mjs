@@ -9,6 +9,7 @@ import { hash } from "./release/schema.mjs";
 const v4 = fileURLToPath(new URL("../", import.meta.url));
 const appFiles = [
   "backend/auth/handler.mjs", "backend/auth/cognito-oauth.mjs", "backend/auth/oauth-handlers.mjs",
+  "backend/auth/account-provisioning.mjs",
   "backend/persistence/session-auth-repository.mjs", "backend/persistence/identity-account-repository.mjs",
   "contracts/oauth.mjs", "contracts/cognito-login.mjs", "contracts/identity-session.mjs",
 ];

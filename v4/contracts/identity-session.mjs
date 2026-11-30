@@ -6,8 +6,13 @@ export const ITEM_TYPES = Object.freeze({
   ACCOUNT: "Account",
   AUTH_TRANSACTION: "AuthTransaction",
   IDENTITY_MAP: "IdentityMap",
+  INVITATION: "Invitation",
   SESSION: "Session",
 });
+
+const ISSUER_BOUND_IDENTITY_VERSION = 2;
+const COGNITO_ISSUER = /^https:\/\/cognito-idp\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9-]+_[A-Za-z0-9]+$/;
+const EMAIL = /^[a-z0-9!#$%&'*+\/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+\/=?^_`{|}~-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 
 export const ACCOUNT_STATUSES = Object.freeze([
   "ACTIVE",
@@ -81,8 +86,8 @@ function assertUserId(value) {
   return value;
 }
 
-function assertContractHeader(item, itemType, keyPrefix) {
-  if (item.contractVersion !== PERSISTENCE_CONTRACT_VERSION) {
+function assertContractHeader(item, itemType, keyPrefix, version = PERSISTENCE_CONTRACT_VERSION) {
+  if (item.contractVersion !== version) {
     fail(`Unsupported persistence contract version: ${item.contractVersion}.`);
   }
   if (item.itemType !== itemType) fail(`Expected ${itemType} item.`);
@@ -131,31 +136,81 @@ export function authTransactionKey(state) {
   return `AUTH_TRANSACTION#${hashOpaqueIdentifier(state)}`;
 }
 
-export function createIdentityMap({ createdAt, subject, userId }) {
+export function createIdentityMap({ createdAt, issuer, subject, userId }) {
   return parseIdentityMap({
-    contractVersion: PERSISTENCE_CONTRACT_VERSION,
+    contractVersion: issuer === undefined ? PERSISTENCE_CONTRACT_VERSION : ISSUER_BOUND_IDENTITY_VERSION,
     createdAt,
     itemType: ITEM_TYPES.IDENTITY_MAP,
     pk: identityMapKey(subject),
     subjectHash: hashIdentitySubject(subject),
     userId,
+    ...(issuer !== undefined && { issuer, status: "ACTIVE" }),
   });
 }
 
 export function parseIdentityMap(item) {
-  assertExactKeys(item, [
-    "contractVersion",
-    "createdAt",
-    "itemType",
-    "pk",
-    "subjectHash",
-    "userId",
-  ]);
-  assertContractHeader(item, ITEM_TYPES.IDENTITY_MAP, "IDENTITY#");
+  const commonFields = ["contractVersion", "createdAt", "itemType", "pk", "subjectHash"];
+  if (item?.contractVersion === ISSUER_BOUND_IDENTITY_VERSION) {
+    const retired = item.status === "RETIRED";
+    assertExactKeys(item, [...commonFields, "issuer", "status", retired ? "retiredAt" : "userId"]);
+    assertContractHeader(item, ITEM_TYPES.IDENTITY_MAP, "IDENTITY#", ISSUER_BOUND_IDENTITY_VERSION);
+    if (!COGNITO_ISSUER.test(assertString(item.issuer, "issuer", 1, 256))) fail("Expected a Cognito issuer.");
+    if (retired) {
+      if (assertIsoTimestamp(item.retiredAt, "retiredAt") < item.createdAt) fail("Identity retirement precedes creation.");
+    } else if (item.status !== "ACTIVE") {
+      fail("IdentityMap status is not supported.");
+    }
+  } else {
+    assertExactKeys(item, [...commonFields, "userId"]);
+    assertContractHeader(item, ITEM_TYPES.IDENTITY_MAP, "IDENTITY#");
+  }
   assertIsoTimestamp(item.createdAt, "createdAt");
   assertDigest(item.subjectHash, "subjectHash");
   if (item.pk !== `IDENTITY#${item.subjectHash}`) fail("IdentityMap key does not match subjectHash.");
-  assertUserId(item.userId);
+  if (item.status !== "RETIRED") assertUserId(item.userId);
+  return frozenCopy(item);
+}
+
+export function normalizeInvitationEmail(email) {
+  const normalized = assertString(email, "email", 1, 254).trim();
+  if (!EMAIL.test(normalized)) fail("Email does not match the invitation address format.");
+  return normalized.toLowerCase();
+}
+
+export function invitationKey(email) {
+  const emailHash = createHash("sha256").update(normalizeInvitationEmail(email), "utf8").digest("hex");
+  return `INVITATION#${emailHash}`;
+}
+
+export function createInvitation({ email, invitationId, createdAt, expiresAt }) {
+  const pk = invitationKey(email);
+  return parseInvitation({
+    pk, emailHash: pk.slice("INVITATION#".length), invitationId, createdAt, expiresAt,
+    contractVersion: PERSISTENCE_CONTRACT_VERSION, itemType: ITEM_TYPES.INVITATION, status: "PENDING",
+  });
+}
+
+export function parseInvitation(item) {
+  const commonFields = ["contractVersion", "itemType", "pk", "emailHash", "invitationId", "createdAt", "expiresAt", "status"];
+  if (item?.status === "CONSUMED") {
+    assertExactKeys(item, [...commonFields, "consumedAt", "consumedBy"]);
+    assertIsoTimestamp(item.consumedAt, "consumedAt");
+    assertUserId(item.consumedBy);
+    if (item.consumedAt < item.createdAt || item.consumedAt >= item.expiresAt) fail("Invitation consumption is outside its lifetime.");
+  } else if (item?.status === "REVOKED") {
+    assertExactKeys(item, [...commonFields, "revokedAt"]);
+    if (assertIsoTimestamp(item.revokedAt, "revokedAt") < item.createdAt) fail("Invitation revocation precedes creation.");
+  } else {
+    assertExactKeys(item, commonFields);
+    if (item.status !== "PENDING") fail("Invitation status is not supported.");
+  }
+  assertContractHeader(item, ITEM_TYPES.INVITATION, "INVITATION#");
+  assertUserId(item.invitationId);
+  assertDigest(item.emailHash, "emailHash");
+  if (item.pk !== `INVITATION#${item.emailHash}`) fail("Invitation key does not match emailHash.");
+  if (assertIsoTimestamp(item.expiresAt, "expiresAt") <= assertIsoTimestamp(item.createdAt, "createdAt")) {
+    fail("Invitation expiry must follow creation.");
+  }
   return frozenCopy(item);
 }
 

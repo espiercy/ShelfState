@@ -5,6 +5,11 @@ import { hashOpaqueIdentifier } from "../../contracts/identity-session.mjs";
 
 const MAX_TOKEN_RESPONSE_BYTES = 32 * 1024;
 const CLOCK_SKEW_SECONDS = 5;
+const validatedIdentities = new WeakSet();
+
+export function isValidatedExternalIdentity(identity) {
+  return validatedIdentities.has(identity);
+}
 
 async function readTokenResponse(response) {
   if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -58,6 +63,7 @@ export function createCognitoOAuth({
   });
 
   return Object.freeze({
+    issuer,
     authorizationUrl({ state, codeChallenge, nonce }) {
       const url = new URL("/oauth2/authorize", domain);
       url.search = new URLSearchParams({
@@ -112,12 +118,14 @@ export function createCognitoOAuth({
         throw new Error("Cognito ID token does not match the login transaction.");
       }
 
-      return Object.freeze({
+      const identity = Object.freeze({
         issuer,
         subject: payload.sub,
         email: payload.email,
         emailVerified: payload.email_verified === true,
       });
+      validatedIdentities.add(identity);
+      return identity;
     },
   });
 }

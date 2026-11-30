@@ -84,7 +84,7 @@ test("all four versioned item contracts validate and reject schema drift", () =>
     [parseSession, value.session],
     [parseAuthTransaction, value.authTransaction],
   ]) {
-    assert.throws(() => parser({ ...item, contractVersion: 2 }), /Unsupported persistence contract version/);
+    assert.throws(() => parser({ ...item, contractVersion: 99 }), /Unsupported persistence contract version/);
     assert.throws(() => parser({ ...item, unexpected: true }), /Unexpected persistence field/);
   }
 });

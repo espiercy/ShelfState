@@ -8,6 +8,26 @@ export function createMemoryPort() {
 
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
+    if (operation === "TransactWriteItems") {
+      const [{ Put: account }, { Put: mapping }, { Update: consume }] = input.TransactItems;
+      const accountKey = compoundKey(account.TableName, account.Item.pk);
+      const mappingKey = compoundKey(mapping.TableName, mapping.Item.pk);
+      const invitation = items.get(compoundKey(consume.TableName, consume.Key.pk));
+      const values = consume.ExpressionAttributeValues;
+      if (items.has(accountKey) || items.has(mappingKey) || !invitation
+        || invitation.itemType !== values[":type"] || invitation.contractVersion !== values[":version"]
+        || invitation.invitationId !== values[":id"] || invitation.emailHash !== values[":email"]
+        || invitation.status !== values[":pending"] || invitation.createdAt !== values[":issued"]
+        || invitation.expiresAt !== values[":expiry"] || invitation.createdAt > values[":now"] || invitation.expiresAt <= values[":now"]) {
+        throw Object.assign(new Error("transaction condition failed"), { name: "TransactionCanceledException" });
+      }
+      items.set(accountKey, structuredClone(account.Item));
+      items.set(mappingKey, structuredClone(mapping.Item));
+      invitation.status = values[":consumed"];
+      invitation.consumedAt = values[":now"];
+      invitation.consumedBy = values[":user"];
+      return {};
+    }
     const key = compoundKey(input.TableName, input.Key?.pk ?? input.Item?.pk);
     if (operation === "PutItem") {
       if (items.has(key)) throw conditionalFailure();

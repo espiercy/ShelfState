@@ -67,7 +67,8 @@ function oauthFailure(statusCode = 400) {
   });
 }
 
-export function createOAuthHandlers({ authTransactions, provider, now = () => new Date() }) {
+export function createOAuthHandlers({ authTransactions, provider, resolveAccount, now = () => new Date() }) {
+  if (typeof resolveAccount !== "function") throw new TypeError("Account resolution is required.");
   async function begin(rawQueryString) {
     let returnPath;
     try {
@@ -133,7 +134,8 @@ export function createOAuthHandlers({ authTransactions, provider, now = () => ne
     if (now().getTime() >= Date.parse(transaction.expiresAt)) {
       throw new Error("OAuth transaction expired during validation.");
     }
-    return Object.freeze({ externalIdentity, returnPath: transaction.returnPath });
+    const account = await resolveAccount(externalIdentity);
+    return Object.freeze({ externalIdentity, account, returnPath: transaction.returnPath });
   }
 
   async function handler(event) {

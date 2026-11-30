@@ -24,7 +24,7 @@ Detailed package rules remain in
 |---|---|
 | Active package | WP-010 — OAuth transaction and callback validation |
 | Repository state | PR #45 implemented the OAuth handlers, single-use AuthTransaction consumption, and OIDC validation. PR #46 added the development deployment integration. PR #47 corrected the Lambda startup boundary. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
-| AWS state | WP-010 is deployed with boundary v2. One real Lambda invocation of the inert API Gateway-style event returned the expected application-level `404 NOT_FOUND`. Interactive OAuth acceptance remains paused, and the synthetic user awaits its first password change. |
+| AWS state | WP-010 is deployed. A real inert API Gateway-style invocation returned the expected application-level `404 NOT_FOUND` after the Lambda startup fix. The subsequent sign-in reached DynamoDB, where boundary v2 denied decryption of the transaction table key. The repository correction scopes access to both KMS keys. The installation and live transaction exercise are tracked in the private WP-010 operation record. Interactive OAuth acceptance remains paused, and the synthetic user awaits its first password change. |
 
 ## Current handoff
 

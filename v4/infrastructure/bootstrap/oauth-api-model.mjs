@@ -45,6 +45,11 @@ const key = `${authFamily.keyPrefix}*`;
 const dataScope = { Action: [...authFamily.actions], Resource: tableArn };
 const dataConditions = { "ForAllValues:StringLike": { [leadingKeys]: key }, Null: { [leadingKeys]: "false" } };
 const logScope = { Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: `${AUTH_LOG_ARN}:log-stream:*` };
+const environmentDecrypt = {
+  Action: "kms:Decrypt",
+  Resource: `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/733c67fd-8f34-489d-8927-909986e76955`,
+};
+const environmentContext = { "kms:EncryptionContext:aws:lambda:FunctionArn": AUTH_FUNCTION_ARN };
 
 export function oauthLogWrites() {
   return { Version: "2012-10-17", Statement: [{ Effect: "Allow", ...structuredClone(logScope) }] };
@@ -61,10 +66,15 @@ export function oauthRuntimeBoundary() {
   return { Version: "2012-10-17", Statement: [
     { Effect: "Allow", ...structuredClone(dataScope), Condition: structuredClone(dataConditions) },
     ...oauthLogWrites().Statement,
-    { Effect: "Deny", NotAction: [...dataScope.Action, ...logScope.Action], Resource: "*" },
+    { Effect: "Deny", NotAction: [...dataScope.Action, ...logScope.Action, environmentDecrypt.Action], Resource: "*" },
     { Effect: "Deny", Action: [...dataScope.Action], NotResource: dataScope.Resource },
     { Effect: "Deny", Action: [...logScope.Action], NotResource: logScope.Resource },
     { Effect: "Deny", ...structuredClone(dataScope), Condition: { Null: { [leadingKeys]: "true" } } },
     { Effect: "Deny", ...structuredClone(dataScope), Condition: { "ForAnyValue:StringNotLike": { [leadingKeys]: key } } },
+    // The AWS-managed Lambda key policy grants the startup decrypt. Preserve
+    // explicit denials for every other key and for missing or different context.
+    { Effect: "Allow", ...environmentDecrypt, Condition: { StringEquals: { ...environmentContext } } },
+    { Effect: "Deny", Action: environmentDecrypt.Action, NotResource: environmentDecrypt.Resource },
+    { Effect: "Deny", ...environmentDecrypt, Condition: { StringNotEquals: { ...environmentContext } } },
   ] };
 }

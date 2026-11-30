@@ -62,10 +62,21 @@ The function binds the accepted pool `us-west-2_CE9uHxYds`, public client
 `shelfstate-v4-dev-session-auth` in its four server-side environment variables.
 The role can use `GetItem`, `PutItem` and `UpdateItem` only on
 `AUTH_TRANSACTION#*` leading keys of that table. The independent boundary
-explicitly denies operations outside those data and log-stream grants, including
-missing or mismatched leading keys. Cognito token exchange and JWKS retrieval
-use public HTTPS. CloudFormation cannot administer the boundary or attach it
-as a managed data policy.
+explicitly denies missing or mismatched leading keys. Cognito token exchange
+and JWKS retrieval use public HTTPS. CloudFormation cannot administer the
+boundary or attach it as a managed data policy.
+
+Lambda startup decrypts its environment configuration with the AWS-managed
+`alias/aws/lambda` key. The original boundary explicitly denied this operation
+before the handler could initialize. The corrected boundary permits only
+`kms:Decrypt` on the resolved key ARN with an exact
+`aws:lambda:FunctionArn` encryption context for `shelfstate-v4-dev-auth`.
+Authenticated CloudTrail readback confirmed that context for this function's
+encrypted configuration. The AWS-managed key policy supplies the matching
+authorization. The runtime role keeps its original identity policies, and the
+boundary explicitly denies decryption on other keys or with missing or different
+function context.
+[Lambda environment encryption](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars-encryption.html)
 
 ### Packaging and synthesis
 

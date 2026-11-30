@@ -168,6 +168,31 @@ test("runtime boundary explicitly blocks missing or mixed transaction keys, othe
   assert.equal(decision(boundary, "cognito-idp:AdminCreateUser", "*"), "explicitDeny");
 });
 
+test("runtime boundary permits startup decryption for the exact managed key and function context", () => {
+  const boundary = oauthRuntimeBoundary();
+  const key = "arn:aws:kms:us-west-2:710058944513:key/733c67fd-8f34-489d-8927-909986e76955";
+  const contextKey = "kms:EncryptionContext:aws:lambda:FunctionArn";
+  const context = { [contextKey]: AUTH_FUNCTION_ARN };
+
+  assert.equal(decision(boundary, "kms:Decrypt", key, context), "allow");
+  assert.equal(decision(boundary, "kms:Decrypt", key, {}), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", key, { "kms:ViaService": "lambda.us-west-2.amazonaws.com" }), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", key, { [contextKey]: `${AUTH_FUNCTION_ARN}-other` }), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", key.replace(/[^/]+$/, "other"), context), "explicitDeny");
+  assert.equal(decision(boundary, "kms:Decrypt", key.replace(AUTH_ACCOUNT, "123456789012"), context), "explicitDeny");
+  for (const action of ["Encrypt", "GenerateDataKey", "CreateGrant", "ReEncryptFrom", "DescribeKey"]) {
+    assert.equal(decision(boundary, `kms:${action}`, key, context), "explicitDeny");
+  }
+});
+
+test("the KMS correction preserves every other statement in the accepted runtime boundary", () => {
+  const prior = oauthRuntimeBoundary();
+  prior.Statement = prior.Statement.filter(statement => statement.Action !== "kms:Decrypt");
+  const ceiling = prior.Statement.find(statement => statement.NotAction);
+  ceiling.NotAction = ceiling.NotAction.filter(action => action !== "kms:Decrypt");
+  assert.equal(hashObject(prior), "b9c3dac3442cda2fcb1ffae95a94f20c42b600d01dc6a77469888fba4eca5669");
+});
+
 function evidence() {
   const templateBytes = Buffer.from(JSON.stringify(template));
   const bootstrapParameter = { ParameterKey: "BootstrapVersion", ParameterValue: "/cdk-bootstrap/hnb659fds/version", ResolvedValue: "32" };

@@ -394,6 +394,17 @@ test("the AWS Lambda entry point uses only the existing transaction table and th
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
+    const smoke = await lambdaHandler({
+      version: "2.0",
+      rawPath: "/__runtime_smoke__",
+      requestContext: { http: { method: "GET" } },
+    });
+    assert.equal(smoke.statusCode, 404);
+    assert.deepEqual(JSON.parse(smoke.body), { code: "NOT_FOUND", message: "Not found." });
+    assert.equal(smoke.cookies, undefined);
+    assert.equal(smoke.headers.Location, undefined);
+    assert.deepEqual(f.memory.calls, []);
+    assert.deepEqual(f.state.calls, []);
     assert.equal((await lambdaHandler(event("/api/v1/health"))).statusCode, 404);
     const start = await lambdaHandler(event(LOGIN_PATH));
     assert.equal(start.statusCode, 303);

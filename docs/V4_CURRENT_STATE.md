@@ -25,7 +25,7 @@ Detailed package rules remain in
 |---|---|
 | Active package | WP-011 — IdentityMap and just-in-time Account provisioning |
 | Repository state | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. The local `account-provisioning` phase now prepares the existing AuthFunction and AuthRole update. WP-012 owns sessions. |
-| AWS state | WP-010 remains deployed with boundary v3. The WP-011 ZIP is retained locally. Asset publication, AWS preparation, execution, and live testing each require authorization. |
+| AWS state | WP-010 remains deployed with boundary v3. The versioned WP-011 ZIP is published and the WP-011 change set is AVAILABLE and unexecuted. Both caller windows are CLOSED. |
 
 ## Current handoff
 
@@ -83,8 +83,20 @@ Detailed package rules remain in
   West v14 and WestEdge v13 already cover the existing Lambda update, role inline-policy rollback,
   and versioned asset reads. Their sizes are 5,924 and 5,627 of 6,144 characters. East v6 stays in place.
   The west prepare-only caller window is scoped to `wp011-<template digest>`. Close it after preparation.
-  Review every page of the stored change set and require exactly two property modifications with
-  `Replacement=False`. Bind later execute authority to its full ID and leave the east window closed.
+  The prepared update has two direct resource modifications. CloudFormation additionally evaluates
+  AuthIntegration and both auth invocation permissions through the unchanged `AuthFunction.Arn`
+  reference. The WP-011 dependency review checks every property detail, the exact service-held
+  template, and the complete accepted physical map. It requires separate digest-pinned authorization
+  for possible replacement of `AuthLoginInvokePermission` and `AuthCallbackInvokePermission` on
+  this exact change set. Any definite replacement or other resource entry fails review.
+  Bind any later execute authority to the full change-set ID and leave the east window closed.
+  [CloudFormation replacement evaluation](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_ResourceChange.html)
+- The two permissions still target the same function and exact API Gateway routes. Replacement could
+  rotate their statement IDs and briefly interrupt auth requests. The installed execution policies
+  cover the provider's `lambda:AddPermission`, `lambda:GetPolicy`, and `lambda:RemovePermission` on
+  the existing auth function, and GET/PATCH on the existing integration. Rollback has the permissions
+  needed to restore the invocation grants. Confirm the effective grants and record any changes in
+  the permission IDs after a separately authorized execution or rollback.
 - Before authorized execution, verify and activate the reviewed boundary version independently.
   Keep browser traffic out of the mutation and rollback window because CloudFormation updates
   Lambda configuration and code sequentially. Close execute authority at terminal status.

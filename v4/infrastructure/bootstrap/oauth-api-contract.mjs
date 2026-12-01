@@ -138,7 +138,7 @@ export function validateOAuthApiPreparation(approval, trustedApprovalDigest, bun
   return authUpdateRequest(bundle.templateBytes, "wp010");
 }
 
-function reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet, schema, prepare) {
+function reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet, schema, prepare, requiredReadback = []) {
   digest(trustedApprovalDigest);
   assert.equal(hashObject(approval), trustedApprovalDigest, "Auth update review pin mismatch");
   object(approval, ["schema", "preparationSha256", "changeSetSha256"]);
@@ -147,7 +147,7 @@ function reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle
   assert.equal(hashObject(changeSet), approval.changeSetSha256, "Change-set review substitution");
   object(changeSet, ["id", "recordedRequest", "stackArn", "name", "status", "executionStatus", "stackStatus",
     "allPagesRead", "storedTemplate", "bootstrapParameter", "capabilities", "rollbackConfiguration",
-    "changes", "prepareAuthorityClosed"]);
+    "changes", "prepareAuthorityClosed", ...requiredReadback]);
   assertCognitoLoginPhysicalArn(changeSet.id, `arn:aws:cloudformation:${AUTH_REGION}:${AUTH_ACCOUNT}:changeSet/${request.ChangeSetName}/`);
   equal(changeSet.recordedRequest, request, "Prepared request differs from the reviewed UPDATE projection");
   assert.equal(changeSet.stackArn, AUTH_STACK_ARN);
@@ -182,6 +182,7 @@ export function validateOAuthApiReview(approval, trustedApprovalDigest, preparat
 
 export const ACCOUNT_PROVISIONING_PREPARE_SCHEMA = "shelfstate.wp011-account-provisioning-prepare/v1";
 export const ACCOUNT_PROVISIONING_REVIEW_SCHEMA = "shelfstate.wp011-account-provisioning-review/v1";
+export const ACCOUNT_PROVISIONING_DEPENDENCY_REVIEW_SCHEMA = "shelfstate.wp011-account-provisioning-review/v2";
 export const DEPLOYED_OAUTH_ASSET = Object.freeze({
   sha256: "64d8e28735de22ad41a8e2f7572e64c69b055429049441a93bfb0dc3a39353ed",
   versionId: "6IUiF_bXiHyICietTu0boxDQJGzJQ8hn",
@@ -249,6 +250,65 @@ export function validateAccountProvisioningReview(approval, trustedApprovalDiges
   equal(changeSet.changes.slice().sort((a, b) => a.logicalId.localeCompare(b.logicalId)), changesForProvisioning(),
     "Expected AuthFunction and AuthRole in-place property modifications");
   return reviewed;
+}
+
+const directProperty = Name => ({
+  Target: { Attribute: "Properties", Name, RequiresRecreation: "Never" },
+  Evaluation: "Static", ChangeSource: "DirectModification",
+});
+const dependentProperty = (Name, CausingEntity, RequiresRecreation = "Never") => ({
+  Target: { Attribute: "Properties", Name, RequiresRecreation },
+  Evaluation: "Dynamic", ChangeSource: "ResourceAttribute", CausingEntity,
+});
+const permissionIds = ["AuthCallbackInvokePermission", "AuthLoginInvokePermission"];
+
+function expectedDependencyChanges(resources) {
+  const change = (logicalId, details, replacement = "False") => ({
+    logicalId, physicalId: resources[logicalId].id, type: AUTH_TYPES[logicalId],
+    action: "Modify", replacement, scope: ["Properties"], details,
+  });
+  return [
+    change("AuthFunction", [directProperty("Code"), directProperty("Environment"), dependentProperty("Role", "AuthRole.Arn")]),
+    change("AuthIntegration", [dependentProperty("IntegrationUri", "AuthFunction.Arn")]),
+    change("AuthRole", [directProperty("Policies")]),
+    ...permissionIds.map(id => change(id, [dependentProperty("FunctionName", "AuthFunction.Arn", "Always")], "Conditional")),
+  ].sort((a, b) => a.logicalId.localeCompare(b.logicalId));
+}
+
+// Keep AWS Details complete in this projection. Preparation already proves
+// exact equality of all other template properties and pins the account,
+// region and physical map that resolve these unchanged ARN references.
+export function validateAccountProvisioningDependencyReview(approval, trustedApprovalDigest, preparation, bundle, changeSet,
+  replacementAuthorization) {
+  const reviewed = reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet,
+    ACCOUNT_PROVISIONING_DEPENDENCY_REVIEW_SCHEMA, validateAccountProvisioningPreparation, ["physicalResources"]);
+  assertAccountProvisioningResourceIdentities(changeSet.physicalResources);
+  equal(changeSet.physicalResources, bundle.preflight.physicalResources, "Physical-resource inventory changed after preparation");
+  assert.ok(Array.isArray(changeSet.changes));
+  const actual = changeSet.changes.map(change => {
+    assert.ok(Array.isArray(change.details), "Complete AWS property details required");
+    return { ...change, details: change.details.slice().sort((a, b) => a.Target.Name.localeCompare(b.Target.Name)) };
+  }).sort((a, b) => a.logicalId.localeCompare(b.logicalId));
+  equal(actual, expectedDependencyChanges(changeSet.physicalResources), "Unexpected WP-011 direct or dependent change");
+
+  const requiredAuthorization = {
+    changeSetId: changeSet.id,
+    changeSetSha256: approval.changeSetSha256,
+    conditionalPermissionReplacements: permissionIds.map(logicalId => ({
+      logicalId, physicalId: changeSet.physicalResources[logicalId].id,
+    })),
+  };
+  if (replacementAuthorization === undefined) {
+    return { status: "CONDITIONAL_PERMISSION_REPLACEMENT_AUTHORIZATION_REQUIRED", requiredAuthorization };
+  }
+  // The trusted digest must come from the separately authorized execution
+  // operation. The inspected CloudFormation evidence supplies no approval.
+  object(replacementAuthorization, ["approval", "trustedApprovalSha256"]);
+  digest(replacementAuthorization.trustedApprovalSha256);
+  assert.equal(hashObject(replacementAuthorization.approval), replacementAuthorization.trustedApprovalSha256,
+    "Conditional replacement authorization pin mismatch");
+  equal(replacementAuthorization.approval, requiredAuthorization, "Conditional replacement authorization scope differs");
+  return { ...reviewed, conditionalPermissionReplacements: requiredAuthorization.conditionalPermissionReplacements };
 }
 
 export function validateOAuthApiClosure(evidence, trustedEvidenceDigest, baselineBindings) {

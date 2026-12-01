@@ -8,6 +8,7 @@ import { assertEdgeWafTemplate } from "../bootstrap/edge-waf-contract.mjs";
 import { assertIdentitySessionTemplate } from "../bootstrap/identity-session-contract.mjs";
 import { assertDevCognitoLoginTemplate } from "../bootstrap/cognito-login-contract.mjs";
 import { assertOAuthApiTemplate } from "../bootstrap/oauth-api-contract.mjs";
+import { ACCOUNT_PROVISIONING_PHASE } from "../bootstrap/oauth-api-model.mjs";
 
 export const STATEFUL_POLICY_METADATA = "ShelfStateStatefulPolicy";
 
@@ -289,7 +290,8 @@ export function validateDevCognitoLoginAssembly(assembly, config) {
 export function validateLocalApiAssembly(assembly, config, phase, bindings) {
   assert.equal(config.environmentName, "dev");
   assert.match(config.accountId ?? "", /^\d{12}$/);
-  assert.ok(["api-parent", "api-children", "oauth-api"].includes(phase));
+  const oauthPhase = phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE;
+  assert.ok(oauthPhase || ["api-parent", "api-children"].includes(phase));
   assert.equal(assembly.stacks.length, CAPABILITY_DEFINITIONS.length);
   const seen = new Set();
   for (const artifact of assembly.stacks) {
@@ -299,7 +301,7 @@ export function validateLocalApiAssembly(assembly, config, phase, bindings) {
     assert.equal(artifact.stackName, `shelfstate-v4-dev-${capability}`);
     assert.equal(artifact.environment.name, `aws://${config.accountId}/${config[definition.regionSource]}`);
     assert.equal(artifact.terminationProtection, false);
-    if (capability === "library-api" && phase === "oauth-api") assertOAuthApiTemplate(artifact.template, bindings);
+    if (capability === "library-api" && oauthPhase) assertOAuthApiTemplate(artifact.template, bindings, phase);
     else if (capability === "library-api") assertLibraryApiTemplate(artifact.template, config.accountId, phase);
     else assertFoundationTemplate(artifact.template, "dev");
   }

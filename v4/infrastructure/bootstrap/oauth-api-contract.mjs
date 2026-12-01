@@ -4,8 +4,9 @@ import { executionPolicies, target } from "./initialization.mjs";
 import { assertLibraryApiTemplate } from "./library-api-contract.mjs";
 import { assertCognitoLoginPhysicalArn } from "./cognito-login-contract.mjs";
 import {
-  AUTH_ACCOUNT, AUTH_API_ID, AUTH_STACK_ARN, AUTH_BOUNDARY_ARN, AUTH_DATA_POLICY_ARN, AUTH_ENV, AUTH_LOG_NAME,
-  AUTH_NAME, AUTH_PATHS, AUTH_REGION, AUTH_TIMEOUT, AUTH_WEST_BASELINE, oauthCode, oauthLogWrites,
+  ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_API_ID, AUTH_STACK_ARN, AUTH_BOUNDARY_ARN, AUTH_DATA_POLICY_ARN, AUTH_ENV,
+  AUTH_LOG_NAME, AUTH_NAME, AUTH_PATHS, AUTH_PROVISIONING_ENV, AUTH_PROVISIONING_POLICY_NAME, AUTH_REGION, AUTH_TIMEOUT,
+  AUTH_WEST_BASELINE, AUTH_WEST_STEADY, oauthAccountProvisioningPolicy, oauthCode, oauthLogWrites,
   oauthRuntimeBoundary, oauthTransactionPolicy,
 } from "./oauth-api-model.mjs";
 
@@ -25,7 +26,9 @@ const arn = id => ({ "Fn::GetAtt": [id, "Arn"] });
 const tags = ["Environment", "ManagedBy", "Project"].map((Key, index) =>
   ({ Key, Value: ["dev", "AWS-CDK", "ShelfState"][index] }));
 
-export function assertOAuthApiTemplate(template, asset) {
+export function assertOAuthApiTemplate(template, asset, phase = "oauth-api") {
+  const code = oauthCode(asset, phase);
+  const provisioning = phase === ACCOUNT_PROVISIONING_PHASE;
   const baseline = structuredClone(template);
   const properties = {
     AuthLogGroup: { LogGroupName: AUTH_LOG_NAME, RetentionInDays: 7, Tags: tags },
@@ -34,10 +37,13 @@ export function assertOAuthApiTemplate(template, asset) {
       AssumeRolePolicyDocument: { Version: "2012-10-17", Statement: [
         { Effect: "Allow", Action: "sts:AssumeRole", Principal: { Service: "lambda.amazonaws.com" } },
       ] },
-      Policies: [{ PolicyName: "AuthLogWrites", PolicyDocument: oauthLogWrites() }] },
+      Policies: [
+        { PolicyName: "AuthLogWrites", PolicyDocument: oauthLogWrites() },
+        ...(provisioning ? [{ PolicyName: AUTH_PROVISIONING_POLICY_NAME, PolicyDocument: oauthAccountProvisioningPolicy() }] : []),
+      ] },
     AuthFunction: { FunctionName: AUTH_NAME, Handler: "backend/auth/handler.handler", Runtime: "nodejs24.x",
       Architectures: ["arm64"], MemorySize: 256, Timeout: AUTH_TIMEOUT, ReservedConcurrentExecutions: 2,
-      Role: arn("AuthRole"), Tags: tags, Code: oauthCode(asset), Environment: { Variables: AUTH_ENV },
+      Role: arn("AuthRole"), Tags: tags, Code: code, Environment: { Variables: provisioning ? AUTH_PROVISIONING_ENV : AUTH_ENV },
       LoggingConfig: { LogGroup: ref("AuthLogGroup"), LogFormat: "JSON", ApplicationLogLevel: "FATAL", SystemLogLevel: "WARN" } },
     AuthIntegration: { ApiId: ref("Api"), IntegrationType: "AWS_PROXY", IntegrationMethod: "POST",
       IntegrationUri: arn("AuthFunction"), PayloadFormatVersion: "2.0", TimeoutInMillis: AUTH_TIMEOUT * 1000 },
@@ -74,6 +80,24 @@ const prepareSchema = "shelfstate.wp010-oauth-api-prepare/v1";
 const reviewSchema = "shelfstate.wp010-oauth-api-review/v1";
 export { prepareSchema as OAUTH_API_PREPARATION_SCHEMA, reviewSchema as OAUTH_API_REVIEW_SCHEMA };
 
+function assertBootstrapParameter(parameter, template) {
+  object(parameter, ["ParameterKey", "ParameterValue", "ResolvedValue"], "Stack bootstrap SSM binding");
+  assert.equal(parameter.ParameterKey, "BootstrapVersion");
+  assert.equal(parameter.ParameterValue, template.Parameters.BootstrapVersion.Default);
+  assert.match(parameter.ResolvedValue, /^[1-9]\d*$/);
+  assert.ok(Number.isSafeInteger(Number(parameter.ResolvedValue)) && Number(parameter.ResolvedValue) >= 6);
+}
+
+function authUpdateRequest(templateBytes, prefix) {
+  return {
+    StackName: AUTH_STACK_ARN, ChangeSetName: `${prefix}-${hash(templateBytes)}`, ChangeSetType: "UPDATE",
+    RoleARN: stackTarget.executionRole, TemplateBody: Buffer.from(templateBytes).toString("utf8"),
+    Parameters: [{ ParameterKey: "BootstrapVersion", UsePreviousValue: true }],
+    Capabilities: ["CAPABILITY_NAMED_IAM"], IncludeNestedStacks: false, ImportExistingResources: false,
+    RollbackConfiguration: structuredClone(rollback),
+  };
+}
+
 // Evidence is a digest-bound projection of separately authenticated AWS
 // readback. The validator performs no AWS calls and confers no authority.
 export function validateOAuthApiPreparation(approval, trustedApprovalDigest, bundle) {
@@ -105,31 +129,21 @@ export function validateOAuthApiPreparation(approval, trustedApprovalDigest, bun
     namedAuthResourcesAbsent: true, approvedEdgeConfigurationVerified: true, executionRoleIsolationVerified: true,
     callerWindowsClosed: true, executionPolicyDigests: AUTH_WEST_BASELINE,
     runtime: { environment: AUTH_ENV, transactionPolicyArn: AUTH_DATA_POLICY_ARN,
-      transactionPolicy: oauthTransactionPolicy(), boundaryArn: AUTH_BOUNDARY_ARN, boundary: oauthRuntimeBoundary() },
+      transactionPolicy: oauthTransactionPolicy(), boundaryArn: AUTH_BOUNDARY_ARN, boundary: oauthRuntimeBoundary({ identityAccount: false }) },
     asset: { ...code, sha256: approval.asset.sha256 }, rollbackConfiguration: rollback,
     noCompetingStackChanges: true,
   }, "Unexpected authenticated WP-010 preflight");
   equal(liveTemplate, baseline, "Native update would change the accepted API template");
-  object(bootstrapParameter, ["ParameterKey", "ParameterValue", "ResolvedValue"], "Stack bootstrap SSM binding");
-  assert.equal(bootstrapParameter.ParameterKey, "BootstrapVersion");
-  assert.equal(bootstrapParameter.ParameterValue, baseline.Parameters.BootstrapVersion.Default);
-  assert.match(bootstrapParameter.ResolvedValue, /^[1-9]\d*$/);
-  assert.ok(Number.isSafeInteger(Number(bootstrapParameter.ResolvedValue)) && Number(bootstrapParameter.ResolvedValue) >= 6);
-  return {
-    StackName: AUTH_STACK_ARN, ChangeSetName: `wp010-${approval.templateSha256}`, ChangeSetType: "UPDATE",
-    RoleARN: stackTarget.executionRole, TemplateBody: Buffer.from(bundle.templateBytes).toString("utf8"),
-    Parameters: [{ ParameterKey: "BootstrapVersion", UsePreviousValue: true }],
-    Capabilities: ["CAPABILITY_NAMED_IAM"], IncludeNestedStacks: false, ImportExistingResources: false,
-    RollbackConfiguration: structuredClone(rollback),
-  };
+  assertBootstrapParameter(bootstrapParameter, baseline);
+  return authUpdateRequest(bundle.templateBytes, "wp010");
 }
 
-export function validateOAuthApiReview(approval, trustedApprovalDigest, preparation, bundle, changeSet) {
+function reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet, schema, prepare) {
   digest(trustedApprovalDigest);
-  assert.equal(hashObject(approval), trustedApprovalDigest, "WP-010 review pin mismatch");
+  assert.equal(hashObject(approval), trustedApprovalDigest, "Auth update review pin mismatch");
   object(approval, ["schema", "preparationSha256", "changeSetSha256"]);
-  assert.equal(approval.schema, reviewSchema);
-  const request = validateOAuthApiPreparation(preparation, approval.preparationSha256, bundle);
+  assert.equal(approval.schema, schema);
+  const request = prepare(preparation, approval.preparationSha256, bundle);
   assert.equal(hashObject(changeSet), approval.changeSetSha256, "Change-set review substitution");
   object(changeSet, ["id", "recordedRequest", "stackArn", "name", "status", "executionStatus", "stackStatus",
     "allPagesRead", "storedTemplate", "bootstrapParameter", "capabilities", "rollbackConfiguration",
@@ -147,6 +161,12 @@ export function validateOAuthApiReview(approval, trustedApprovalDigest, preparat
   equal(changeSet.bootstrapParameter, bundle.preflight.bootstrapParameter, "Resolved bootstrap binding changed");
   equal(changeSet.capabilities, request.Capabilities, "Wrong capabilities");
   equal(changeSet.rollbackConfiguration, request.RollbackConfiguration, "Wrong rollback configuration");
+  return { status: "LOCAL_REVIEW_VALIDATED_NOT_DEPLOYMENT_AUTHORIZATION",
+    executionRequest: { StackName: AUTH_STACK_ARN, ChangeSetName: changeSet.id, DisableRollback: false } };
+}
+
+export function validateOAuthApiReview(approval, trustedApprovalDigest, preparation, bundle, changeSet) {
+  const reviewed = reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet, reviewSchema, validateOAuthApiPreparation);
   assert.equal(changeSet.changes.length, Object.keys(AUTH_TYPES).length);
   const seen = new Set();
   for (const change of changeSet.changes) {
@@ -157,8 +177,78 @@ export function validateOAuthApiReview(approval, trustedApprovalDigest, preparat
     if (Object.hasOwn(change, "replacement")) assert.equal(change.replacement, "False");
     seen.add(change.logicalId);
   }
-  return { status: "LOCAL_REVIEW_VALIDATED_NOT_DEPLOYMENT_AUTHORIZATION",
-    executionRequest: { StackName: AUTH_STACK_ARN, ChangeSetName: changeSet.id, DisableRollback: false } };
+  return reviewed;
+}
+
+export const ACCOUNT_PROVISIONING_PREPARE_SCHEMA = "shelfstate.wp011-account-provisioning-prepare/v1";
+export const ACCOUNT_PROVISIONING_REVIEW_SCHEMA = "shelfstate.wp011-account-provisioning-review/v1";
+export const DEPLOYED_OAUTH_ASSET = Object.freeze({
+  sha256: "64d8e28735de22ad41a8e2f7572e64c69b055429049441a93bfb0dc3a39353ed",
+  versionId: "6IUiF_bXiHyICietTu0boxDQJGzJQ8hn",
+});
+const deployedTemplateSha256 = "6d5eeb91a8c7e91138c76a8ddd3b5ae9d792439464cf2a262623ddfd51f20a1c";
+const deployedResourcesSha256 = "1d6dc944802ac50bb4fc834577629d73e956e9f4787cd04c3e100f50566d199c";
+const deployedRuntimeBoundarySha256 = "1d10d47637a99057bbc99d6e68af335278a4bf8eb4eb0a09cc66558700375f5a";
+const changesForProvisioning = () => ["AuthFunction", "AuthRole"].map(logicalId => ({
+  logicalId, physicalId: AUTH_NAME, type: AUTH_TYPES[logicalId], action: "Modify", replacement: "False", scope: ["Properties"],
+}));
+
+export function assertAccountProvisioningUpdate(liveTemplate, candidate, asset) {
+  assert.equal(hashObject(liveTemplate), deployedTemplateSha256, "WP-010 template must match the accepted deployed template");
+  assertOAuthApiTemplate(liveTemplate, DEPLOYED_OAUTH_ASSET);
+  assertOAuthApiTemplate(candidate, asset, ACCOUNT_PROVISIONING_PHASE);
+  const compared = structuredClone(candidate);
+  for (const property of ["Code", "Environment"]) {
+    compared.Resources.AuthFunction.Properties[property] = liveTemplate.Resources.AuthFunction.Properties[property];
+  }
+  compared.Resources.AuthRole.Properties.Policies = liveTemplate.Resources.AuthRole.Properties.Policies;
+  equal(compared, liveTemplate, "WP-011 may update only AuthFunction Code/Environment and AuthRole Policies");
+}
+
+export function assertAccountProvisioningResourceIdentities(resources) {
+  assert.equal(hashObject(resources), deployedResourcesSha256, "Complete WP-010 physical resource map must be preserved");
+}
+
+// Only a local projection of independently authenticated readback. Staging
+// requires the accepted v3 default. Boundary activation is separately reviewed.
+export function validateAccountProvisioningPreparation(approval, trustedApprovalDigest, bundle) {
+  digest(trustedApprovalDigest);
+  assert.equal(hashObject(approval), trustedApprovalDigest, "WP-011 preparation pin mismatch");
+  object(approval, ["schema", "templateSha256", "asset", "preflightSha256"]);
+  assert.equal(approval.schema, ACCOUNT_PROVISIONING_PREPARE_SCHEMA);
+  object(bundle, ["templateBytes", "assetBytes", "preflight"]);
+  assert.equal(hash(bundle.templateBytes), approval.templateSha256, "Template byte substitution");
+  assert.ok(bundle.templateBytes.byteLength <= 51200, "Use the reviewed inline TemplateBody");
+  assert.equal(hash(bundle.assetBytes), approval.asset.sha256, "Versioned ZIP byte substitution");
+  const code = oauthCode(approval.asset, ACCOUNT_PROVISIONING_PHASE);
+  const template = parseEvidenceJson(bundle.templateBytes);
+  const preflight = bundle.preflight;
+  assert.equal(hashObject(preflight), approval.preflightSha256, "Preflight substitution");
+  object(preflight, ["account", "region", "stackArn", "executionRole", "status", "liveTemplate",
+    "physicalResources", "bootstrapParameter", "callerWindowsClosed", "executionPolicyDigests", "runtimeBoundary",
+    "runtimeDependenciesVerified", "asset", "rollbackConfiguration", "noCompetingStackChanges"]);
+  const { status, liveTemplate, physicalResources, bootstrapParameter, ...bindings } = preflight;
+  assert.ok(["UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"].includes(status), "Expected an idle existing auth stack");
+  equal(bindings, {
+    account: AUTH_ACCOUNT, region: AUTH_REGION, stackArn: AUTH_STACK_ARN, executionRole: stackTarget.executionRole,
+    callerWindowsClosed: true, executionPolicyDigests: AUTH_WEST_STEADY,
+    runtimeBoundary: { arn: AUTH_BOUNDARY_ARN, version: "v3", sha256: deployedRuntimeBoundarySha256 },
+    runtimeDependenciesVerified: true, asset: { ...code, sha256: approval.asset.sha256 },
+    rollbackConfiguration: rollback, noCompetingStackChanges: true,
+  }, "Unexpected authenticated WP-011 preflight");
+  assertAccountProvisioningResourceIdentities(physicalResources);
+  assertAccountProvisioningUpdate(liveTemplate, template, approval.asset);
+  assertBootstrapParameter(bootstrapParameter, liveTemplate);
+  return authUpdateRequest(bundle.templateBytes, "wp011");
+}
+
+export function validateAccountProvisioningReview(approval, trustedApprovalDigest, preparation, bundle, changeSet) {
+  const reviewed = reviewedAuthUpdate(approval, trustedApprovalDigest, preparation, bundle, changeSet,
+    ACCOUNT_PROVISIONING_REVIEW_SCHEMA, validateAccountProvisioningPreparation);
+  assert.ok(Array.isArray(changeSet.changes), "Expected two in-place property modifications");
+  equal(changeSet.changes.slice().sort((a, b) => a.logicalId.localeCompare(b.logicalId)), changesForProvisioning(),
+    "Expected AuthFunction and AuthRole in-place property modifications");
+  return reviewed;
 }
 
 export function validateOAuthApiClosure(evidence, trustedEvidenceDigest, baselineBindings) {

@@ -11,10 +11,15 @@ import { resolveEnvironmentConfig } from "../infrastructure/lib/environment.mjs"
 import { validateLocalApiAssembly } from "../infrastructure/lib/template-guards.mjs";
 import { callerWindowCap, executionPolicies, target } from "../infrastructure/bootstrap/initialization.mjs";
 import {
+  ACCOUNT_PROVISIONING_PREPARE_SCHEMA, ACCOUNT_PROVISIONING_REVIEW_SCHEMA, DEPLOYED_OAUTH_ASSET,
   AUTH_TYPES, OAUTH_API_PREPARATION_SCHEMA, OAUTH_API_REVIEW_SCHEMA, assertOAuthApiTemplate,
+  assertAccountProvisioningResourceIdentities, assertAccountProvisioningUpdate,
+  validateAccountProvisioningPreparation, validateAccountProvisioningReview,
   validateOAuthApiClosure, validateOAuthApiPreparation, validateOAuthApiReview,
 } from "../infrastructure/bootstrap/oauth-api-contract.mjs";
 import {
+  ACCOUNT_PROVISIONING_PHASE, AUTH_IDENTITY_TABLE, AUTH_PROVISIONING_ENV, AUTH_PROVISIONING_POLICY_NAME,
+  AUTH_TABLE, AUTH_WEST_STEADY, oauthAccountProvisioningPolicy, oauthLogWrites,
   AUTH_ACCOUNT, AUTH_API_ID, AUTH_BOUNDARY_ARN, AUTH_DATA_POLICY_ARN, AUTH_ENV, AUTH_FUNCTION_ARN,
   AUTH_LOG_ARN, AUTH_LOG_NAME, AUTH_NAME, AUTH_REGION, AUTH_ROLE_ARN, AUTH_STACK_ARN, AUTH_WEST_BASELINE,
   oauthCode, oauthRuntimeBoundary, oauthTransactionPolicy,
@@ -43,7 +48,7 @@ const templateWith = (selectedPhase, capability, bindings) => {
     initializationPhase: selectedPhase, ...(bindings ? { initializationBindings: bindings } : {}),
   });
   const assembly = app.synth();
-  if (selectedPhase === phase) validateLocalApiAssembly(assembly, configuration, phase, bindings);
+  if ([phase, ACCOUNT_PROVISIONING_PHASE].includes(selectedPhase)) validateLocalApiAssembly(assembly, configuration, selectedPhase, bindings);
   return Template.fromStack(stacks.get(capability)).toJSON();
 };
 let template, existingTemplate;
@@ -150,7 +155,7 @@ test("CloudFormation authority preserves each installed partition and narrows fr
 });
 
 test("runtime boundary explicitly blocks missing or mixed transaction keys, other data and logging destinations", () => {
-  const boundary = oauthRuntimeBoundary();
+  const boundary = oauthRuntimeBoundary({ identityAccount: false });
   const resource = `arn:aws:dynamodb:${AUTH_REGION}:${AUTH_ACCOUNT}:table/${AUTH_ENV.SHELFSTATE_SESSION_AUTH_TABLE}`;
   const transactionOnly = { "dynamodb:LeadingKeys": ["AUTH_TRANSACTION#opaque"] };
   for (const operation of ["GetItem", "PutItem", "UpdateItem"]) {
@@ -169,7 +174,7 @@ test("runtime boundary explicitly blocks missing or mixed transaction keys, othe
 });
 
 test("runtime boundary permits startup decryption for the exact managed key and function context", () => {
-  const boundary = oauthRuntimeBoundary();
+  const boundary = oauthRuntimeBoundary({ identityAccount: false });
   const key = "arn:aws:kms:us-west-2:710058944513:key/733c67fd-8f34-489d-8927-909986e76955";
   const contextKey = "kms:EncryptionContext:aws:lambda:FunctionArn";
   const context = { [contextKey]: AUTH_FUNCTION_ARN };
@@ -186,7 +191,7 @@ test("runtime boundary permits startup decryption for the exact managed key and 
 });
 
 test("runtime boundary permits table decryption only through DynamoDB for the exact table and account", () => {
-  const boundary = oauthRuntimeBoundary();
+  const boundary = oauthRuntimeBoundary({ identityAccount: false });
   const dynamoKey = "arn:aws:kms:us-west-2:710058944513:key/bb9ab842-cdc6-41d7-97e0-cd108b8d14fd";
   const lambdaKey = "arn:aws:kms:us-west-2:710058944513:key/733c67fd-8f34-489d-8927-909986e76955";
   const viaService = "kms:ViaService";
@@ -219,11 +224,92 @@ test("runtime boundary permits table decryption only through DynamoDB for the ex
 });
 
 test("the KMS correction preserves every other statement in the accepted runtime boundary", () => {
-  const prior = oauthRuntimeBoundary();
+  const prior = oauthRuntimeBoundary({ identityAccount: false });
   prior.Statement = prior.Statement.filter(statement => statement.Action !== "kms:Decrypt");
   const ceiling = prior.Statement.find(statement => statement.NotAction);
   ceiling.NotAction = ceiling.NotAction.filter(action => action !== "kms:Decrypt");
   assert.equal(hashObject(prior), "b9c3dac3442cda2fcb1ffae95a94f20c42b600d01dc6a77469888fba4eca5669");
+});
+
+test("WP-011 complete runtime permissions admit the three DynamoDB transaction member contexts", () => {
+  const table = name => `arn:aws:dynamodb:${AUTH_REGION}:${AUTH_ACCOUNT}:table/${name}`;
+  const identityAccount = table(AUTH_IDENTITY_TABLE);
+  const sessionAuth = table(AUTH_TABLE);
+  const leading = "dynamodb:LeadingKeys";
+  const enclosing = "dynamodb:EnclosingOperation";
+  const context = (...keys) => ({ [leading]: keys });
+  const transaction = (...keys) => ({ ...context(...keys), [enclosing]: "TransactWriteItems" });
+  const boundary = oauthRuntimeBoundary();
+  const grant = { Version: "2012-10-17", Statement: [
+    ...oauthTransactionPolicy().Statement, ...oauthLogWrites().Statement, ...oauthAccountProvisioningPolicy().Statement,
+  ] };
+  const expect = (operation, resource, conditions, allowed) => {
+    const action = "dynamodb:" + operation;
+    assert.equal(decision(boundary, action, resource, conditions), allowed ? "allow" : "explicitDeny", action);
+    assert.equal(decision(grant, action, resource, conditions) === "allow", allowed, action);
+  };
+  for (const key of ["IDENTITY#synthetic", "ACCOUNT#synthetic", "INVITATION#synthetic"]) {
+    expect("GetItem", identityAccount, context(key), true);
+    expect("PutItem", identityAccount, transaction(key), !key.startsWith("INVITATION#"));
+    expect("UpdateItem", identityAccount, transaction(key), key.startsWith("INVITATION#"));
+    expect("PutItem", identityAccount, context(key), false);
+    expect("UpdateItem", identityAccount, context(key), false);
+  }
+  for (const operation of ["GetItem", "PutItem", "UpdateItem"]) {
+    expect(operation, sessionAuth, context("AUTH_TRANSACTION#synthetic"), true);
+    expect(operation, sessionAuth, transaction("ACCOUNT#synthetic"), false);
+    expect(operation, identityAccount, transaction("AUTH_TRANSACTION#synthetic"), false);
+    expect(operation, identityAccount, transaction("ACCOUNT#synthetic", "SESSION#synthetic"), false);
+    expect(operation, identityAccount, transaction(""), false);
+    expect(operation, identityAccount, { [enclosing]: "TransactWriteItems" }, false);
+    expect(operation, table("unrelated"), transaction("ACCOUNT#synthetic"), false);
+  }
+  expect("PutItem", identityAccount, { ...context("ACCOUNT#synthetic"), [enclosing]: "ExecuteTransaction" }, false);
+  expect("UpdateItem", identityAccount, { ...context("INVITATION#synthetic"), [enclosing]: "BatchWriteItem" }, false);
+  expect("PutItem", identityAccount, transaction("ACCOUNT#synthetic", "IDENTITY#synthetic"), true);
+  expect("PutItem", identityAccount, transaction("ACCOUNT#synthetic", "INVITATION#synthetic"), false);
+  expect("UpdateItem", identityAccount, transaction("INVITATION#synthetic", "IDENTITY#synthetic"), false);
+  for (const operation of ["Scan", "Query", "DeleteItem", "UpdateTable", "ConditionCheckItem", "PartiQLInsert"]) {
+    expect(operation, identityAccount, transaction("ACCOUNT#synthetic"), false);
+  }
+  for (const action of ["logs:CreateLogStream", "logs:PutLogEvents"]) {
+    assert.equal(decision(boundary, action, AUTH_LOG_ARN + ":log-stream:owned"), "allow");
+    assert.equal(decision(grant, action, AUTH_LOG_ARN + ":log-stream:owned"), "allow");
+    assert.equal(decision(boundary, action, AUTH_LOG_ARN + "-other:log-stream:owned"), "explicitDeny");
+  }
+  assert.equal(decision(boundary, "cognito-idp:AdminCreateUser", "*"), "explicitDeny");
+  assert.ok(JSON.stringify(boundary).length <= 6144);
+  assert.ok(JSON.stringify(oauthAccountProvisioningPolicy()).length + JSON.stringify(oauthLogWrites()).length <= 10240);
+});
+
+test("WP-011 allows only both approved DynamoDB table contexts and preserves Lambda startup", () => {
+  const boundary = oauthRuntimeBoundary();
+  const prior = oauthRuntimeBoundary({ identityAccount: false });
+  assert.equal(hashObject(prior), "1d10d47637a99057bbc99d6e68af335278a4bf8eb4eb0a09cc66558700375f5a");
+  const arn = id => `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/${id}`;
+  const environmentKey = arn("733c67fd-8f34-489d-8927-909986e76955");
+  const dynamoKey = arn("bb9ab842-cdc6-41d7-97e0-cd108b8d14fd");
+  const lambdaContext = { "kms:EncryptionContext:aws:lambda:FunctionArn": AUTH_FUNCTION_ARN };
+  const via = "kms:ViaService";
+  const subscriber = "kms:EncryptionContext:aws:dynamodb:subscriberId";
+  const table = "kms:EncryptionContext:aws:dynamodb:tableName";
+  assert.equal(decision(boundary, "kms:Decrypt", environmentKey, lambdaContext), "allow");
+  assert.equal(decision(boundary, "kms:Decrypt", environmentKey, {}), "explicitDeny");
+  for (const tableName of [AUTH_TABLE, AUTH_IDENTITY_TABLE]) {
+    const scope = { [via]: "dynamodb.us-west-2.amazonaws.com", [subscriber]: AUTH_ACCOUNT, [table]: tableName };
+    assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, scope), "allow");
+    assert.equal(decision(boundary, "kms:Decrypt", environmentKey, scope), "explicitDeny");
+    assert.equal(decision(boundary, "kms:Decrypt", dynamoKey.replace(/[^/]+$/, "unrelated"), scope), "explicitDeny");
+    for (const [key, wrong] of [[via, "dynamodb.us-east-1.amazonaws.com"], [subscriber, "123456789012"], [table, "unrelated"]]) {
+      const { [key]: removed, ...incomplete } = scope;
+      assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, incomplete), "explicitDeny");
+      assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, { ...scope, [key]: wrong }), "explicitDeny");
+    }
+    for (const action of ["Encrypt", "GenerateDataKey", "CreateGrant", "ReEncryptFrom", "DescribeKey"]) {
+      assert.equal(decision(boundary, "kms:" + action, dynamoKey, scope), "explicitDeny");
+    }
+  }
+  assert.equal(decision(boundary, "kms:Decrypt", dynamoKey, lambdaContext), "explicitDeny");
 });
 
 function evidence() {
@@ -243,7 +329,7 @@ function evidence() {
     namedAuthResourcesAbsent: true, approvedEdgeConfigurationVerified: true, executionRoleIsolationVerified: true,
     callerWindowsClosed: true, executionPolicyDigests: AUTH_WEST_BASELINE,
     runtime: { environment: AUTH_ENV, transactionPolicyArn: AUTH_DATA_POLICY_ARN, transactionPolicy: oauthTransactionPolicy(),
-      boundaryArn: AUTH_BOUNDARY_ARN, boundary: oauthRuntimeBoundary() },
+      boundaryArn: AUTH_BOUNDARY_ARN, boundary: oauthRuntimeBoundary({ identityAccount: false }) },
     asset: { ...oauthCode(asset), sha256: asset.sha256 }, bootstrapParameter, rollbackConfiguration, noCompetingStackChanges: true,
   };
   const preparation = { schema: OAUTH_API_PREPARATION_SCHEMA, templateSha256: hash(templateBytes), asset,
@@ -347,6 +433,145 @@ test("closeout accepts only the complete update and the installed policies bound
     mutate(candidate);
     assert.throws(() => check(candidate));
   }
+});
+
+function provisioningEvidence() {
+  const deployed = templateWith(phase, "library-api", DEPLOYED_OAUTH_ASSET);
+  const candidate = templateWith(ACCOUNT_PROVISIONING_PHASE, "library-api", asset);
+  const templateBytes = Buffer.from(JSON.stringify(candidate));
+  const resourceNames = {
+    ...evidence().bundle.preflight.physicalResources,
+    AuthFunction: AUTH_NAME, AuthRole: AUTH_NAME, AuthLogGroup: AUTH_LOG_NAME, AuthIntegration: "1v366jh",
+    AuthLoginRoute: "roczgge", AuthCallbackRoute: "rvhl2xm",
+    AuthLoginInvokePermission: "shelfstate-v4-dev-library-api-AuthLoginInvokePermission-bofOlK9U5w4T",
+    AuthCallbackInvokePermission: "shelfstate-v4-dev-library-api-AuthCallbackInvokePermission-PSOZPcOYMEJj",
+  };
+  const physicalResources = Object.fromEntries(Object.entries(resourceNames).map(([logicalId, id]) =>
+    [logicalId, { id, type: deployed.Resources[logicalId].Type }]));
+  const bootstrapParameter = { ParameterKey: "BootstrapVersion", ParameterValue: deployed.Parameters.BootstrapVersion.Default, ResolvedValue: "32" };
+  const rollbackConfiguration = { MonitoringTimeInMinutes: 0, RollbackTriggers: [] };
+  const preflight = {
+    account: AUTH_ACCOUNT, region: AUTH_REGION, stackArn: AUTH_STACK_ARN, executionRole: deployment.executionRole, status: "UPDATE_COMPLETE",
+    liveTemplate: deployed, physicalResources, bootstrapParameter, callerWindowsClosed: true, executionPolicyDigests: AUTH_WEST_STEADY,
+    runtimeBoundary: { arn: AUTH_BOUNDARY_ARN, version: "v3", sha256: hashObject(oauthRuntimeBoundary({ identityAccount: false })) },
+    runtimeDependenciesVerified: true, noCompetingStackChanges: true, rollbackConfiguration,
+    asset: { ...oauthCode(asset, ACCOUNT_PROVISIONING_PHASE), sha256: asset.sha256 },
+  };
+  const preparation = { schema: ACCOUNT_PROVISIONING_PREPARE_SCHEMA, templateSha256: hash(templateBytes), asset, preflightSha256: hashObject(preflight) };
+  const bundle = { templateBytes, assetBytes, preflight };
+  const request = validateAccountProvisioningPreparation(preparation, hashObject(preparation), bundle);
+  const changeSet = {
+    id: `arn:aws:cloudformation:${AUTH_REGION}:${AUTH_ACCOUNT}:changeSet/${request.ChangeSetName}/55555555-4444-3333-2222-111111111111`,
+    recordedRequest: request, stackArn: AUTH_STACK_ARN, name: request.ChangeSetName, status: "CREATE_COMPLETE", executionStatus: "AVAILABLE",
+    stackStatus: "UPDATE_COMPLETE", allPagesRead: true, storedTemplate: candidate, bootstrapParameter,
+    capabilities: request.Capabilities, rollbackConfiguration, prepareAuthorityClosed: true,
+    changes: ["AuthRole", "AuthFunction"].map(logicalId => ({
+      logicalId, type: AUTH_TYPES[logicalId], physicalId: AUTH_NAME, action: "Modify", replacement: "False", scope: ["Properties"],
+    })),
+  };
+  const review = { schema: ACCOUNT_PROVISIONING_REVIEW_SCHEMA, preparationSha256: hashObject(preparation), changeSetSha256: hashObject(changeSet) };
+  return { preparation, bundle, request, changeSet, review };
+}
+
+test("WP-011 changes only existing AuthFunction Code/Environment and AuthRole Policies", () => {
+  const { bundle, changeSet } = provisioningEvidence();
+  const { liveTemplate } = bundle.preflight;
+  const candidate = changeSet.storedTemplate;
+  assertAccountProvisioningUpdate(liveTemplate, candidate, asset);
+  assert.deepEqual(candidate.Resources.AuthFunction.Properties.Environment.Variables, AUTH_PROVISIONING_ENV);
+  assert.equal(candidate.Resources.AuthFunction.Properties.Environment.Variables.SHELFSTATE_IDENTITY_ACCOUNT_TABLE, AUTH_IDENTITY_TABLE);
+  assert.deepEqual(candidate.Resources.AuthRole.Properties.Policies, [
+    { PolicyName: "AuthLogWrites", PolicyDocument: oauthLogWrites() },
+    { PolicyName: AUTH_PROVISIONING_POLICY_NAME, PolicyDocument: oauthAccountProvisioningPolicy() },
+  ]);
+  const changed = Object.keys(candidate.Resources).filter(id => hashObject(candidate.Resources[id]) !== hashObject(liveTemplate.Resources[id]));
+  assert.deepEqual(changed.sort(), ["AuthFunction", "AuthRole"]);
+  for (const mutate of [
+    t => { t.Resources.AuthFunction.Properties.Timeout = 14; },
+    t => { t.Resources.AuthFunction.Properties.Environment.Variables.SHELFSTATE_COGNITO_CLIENT_ID = "wrong"; },
+    t => { t.Resources.AuthFunction.Properties.Environment.Variables.SHELFSTATE_IDENTITY_ACCOUNT_TABLE += "-wrong"; },
+    t => { delete t.Resources.AuthFunction.Properties.Code.S3ObjectVersion; },
+    t => { t.Resources.AuthRole.Properties.ManagedPolicyArns.push(AUTH_BOUNDARY_ARN); },
+    t => { t.Resources.AuthRole.Properties.Policies.pop(); },
+    t => { t.Resources.AuthRole.Properties.Policies[1].PolicyDocument.Statement[0].Resource = "*"; },
+    t => { t.Resources.HealthFunction.Properties.MemorySize = 512; },
+    t => { delete t.Resources.AuthCallbackRoute; },
+    t => { t.Resources.Unapproved = { Type: "AWS::DynamoDB::Table" }; },
+    t => { t.Metadata.ShelfState.WorkPackage = "different"; },
+  ]) {
+    const modified = structuredClone(candidate);
+    mutate(modified);
+    assert.throws(() => assertAccountProvisioningUpdate(liveTemplate, modified, asset));
+  }
+});
+
+test("WP-011 requires an exact versioned asset, accepted live stack and two nonreplacing modifications", () => {
+  const { preparation, bundle, request, changeSet, review } = provisioningEvidence();
+  assert.equal(request.ChangeSetName, "wp011-" + preparation.templateSha256);
+  assert.deepEqual(validateAccountProvisioningReview(review, hashObject(review), preparation, bundle, changeSet).executionRequest,
+    { StackName: AUTH_STACK_ARN, ChangeSetName: changeSet.id, DisableRollback: false });
+  for (const mutate of [
+    c => { c.changes[0].replacement = "Conditional"; },
+    c => { c.changes[0].physicalId = "another-role"; },
+    c => { c.changes[0].action = "Add"; },
+    c => { c.changes[0].scope = ["Properties", "Tags"]; },
+    c => { c.changes.push({ ...c.changes[0] }); },
+    c => { c.changes.shift(); },
+    c => { c.prepareAuthorityClosed = false; },
+    c => { c.recordedRequest.TemplateURL = "https://unapproved.invalid/"; },
+  ]) {
+    const changed = structuredClone(changeSet);
+    mutate(changed);
+    const pin = { ...review, changeSetSha256: hashObject(changed) };
+    assert.throws(() => validateAccountProvisioningReview(pin, hashObject(pin), preparation, bundle, changed));
+  }
+  for (const mutate of [
+    p => { p.runtimeBoundary.version = "v4"; },
+    p => { p.noCompetingStackChanges = false; },
+    p => { p.asset.S3ObjectVersion = "null"; },
+    p => { p.executionPolicyDigests = AUTH_WEST_BASELINE; },
+    p => { p.physicalResources.AuthLoginRoute.id = "different"; },
+  ]) {
+    const changed = structuredClone(bundle.preflight);
+    mutate(changed);
+    const pin = { ...preparation, preflightSha256: hashObject(changed) };
+    assert.throws(() => validateAccountProvisioningPreparation(pin, hashObject(pin), { ...bundle, preflight: changed }));
+  }
+  assertAccountProvisioningResourceIdentities(bundle.preflight.physicalResources);
+  assert.throws(() => validateAccountProvisioningPreparation(preparation, hashObject(preparation), { ...bundle, assetBytes: Buffer.from("wrong ZIP") }));
+});
+
+test("WP-011 steady policies cover the exact auth update with distinct closed, prepare and execute windows", () => {
+  const bindings = { ...baselineBindings, authIntegrationId: "1v366jh", authLoginRouteId: "roczgge", authCallbackRouteId: "rvhl2xm" };
+  const policies = executionPolicies(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, "steady", bindings);
+  assert.deepEqual(policies.map(hashObject), AUTH_WEST_STEADY);
+  assert.ok(policies.every(policy => JSON.stringify(policy).length <= 6144));
+  assert.throws(() => executionPolicies(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, "initialization", bindings));
+  assert.throws(() => executionPolicies(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, "steady", { ...bindings, authCallbackRouteId: "wrong" }));
+  const composed = { Version: "2012-10-17", Statement: policies.flatMap(policy => policy.Statement) };
+  for (const [action, resource] of [
+    ["lambda:UpdateFunctionCode", AUTH_FUNCTION_ARN], ["lambda:UpdateFunctionConfiguration", AUTH_FUNCTION_ARN],
+    ["iam:PutRolePolicy", AUTH_ROLE_ARN], ["iam:DeleteRolePolicy", AUTH_ROLE_ARN], ["iam:GetRolePolicy", AUTH_ROLE_ARN],
+    ["s3:GetObjectVersion", `arn:aws:s3:::${oauthCode(asset, ACCOUNT_PROVISIONING_PHASE).S3Bucket}/${oauthCode(asset, ACCOUNT_PROVISIONING_PHASE).S3Key}`],
+  ]) {
+    assert.equal(decision(composed, action, resource), "allow", action);
+    assert.notEqual(decision(composed, action, resource.replace("v4-dev", "v4-prod").replace(AUTH_ACCOUNT, "111111111111")), "allow");
+  }
+  const { request, changeSet } = provisioningEvidence();
+  const context = { "cloudformation:ChangeSetName": request.ChangeSetName, "cloudformation:RoleArn": deployment.executionRole };
+  const bound = { stackArn: AUTH_STACK_ARN, changeSetId: changeSet.id };
+  const prepare = callerWindowCap(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, AUTH_REGION, request.ChangeSetName, "prepare");
+  const execute = callerWindowCap(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, AUTH_REGION, request.ChangeSetName, "execute", bound);
+  assert.equal(decision(prepare, "cloudformation:CreateChangeSet", AUTH_STACK_ARN, context), "allow");
+  assert.equal(decision(prepare, "cloudformation:ExecuteChangeSet", AUTH_STACK_ARN, context), "explicitDeny");
+  assert.equal(decision(execute, "cloudformation:ExecuteChangeSet", AUTH_STACK_ARN, context), "allow");
+  assert.equal(decision(execute, "cloudformation:CreateChangeSet", AUTH_STACK_ARN, context), "explicitDeny");
+  assert.equal(decision(prepare, "cloudformation:CreateChangeSet", AUTH_STACK_ARN + "-other", context), "explicitDeny");
+  assert.equal(decision(execute, "cloudformation:ExecuteChangeSet", AUTH_STACK_ARN, {}), "explicitDeny");
+  assert.throws(() => callerWindowCap(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, AUTH_REGION, request.ChangeSetName, "execute", { ...bound, changeSetId: request.ChangeSetName }));
+  const closed = "ec287041571613f9a632961fdafb2998eeb11241786bf6fde58399f31a432c11";
+  assert.equal(hashObject(callerWindowCap(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, AUTH_REGION, request.ChangeSetName, "closed")), closed);
+  assert.equal(hashObject(callerWindowCap(AUTH_ACCOUNT, ACCOUNT_PROVISIONING_PHASE, "us-east-1", request.ChangeSetName, "prepare")), closed);
 });
 
 test("the auth archive loads the existing handler from its own pinned dependency closure", () => {

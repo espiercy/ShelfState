@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-11-30. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-01. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -24,8 +24,8 @@ Detailed package rules remain in
 | Field | Current state |
 |---|---|
 | Active package | WP-011 — IdentityMap and just-in-time Account provisioning |
-| Repository state | The OAuth callback resolves an issuer-bound IdentityMap and active Account or atomically provisions a default `USER` against an approved invitation. It returns only the existing browser redirect and transient-cookie clear. WP-012 owns sessions. |
-| AWS state | WP-010 remains deployed with boundary v3. The WP-011 runtime permissions, artifact, configuration, fixture seeding, and real-AWS tests require separate authorization. |
+| Repository state | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. The local `account-provisioning` phase now prepares the existing AuthFunction and AuthRole update. WP-012 owns sessions. |
+| AWS state | WP-010 remains deployed with boundary v3. The WP-011 ZIP is retained locally. Asset publication, AWS preparation, execution, and live testing each require authorization. |
 
 ## Current handoff
 
@@ -50,33 +50,65 @@ Detailed package rules remain in
   IdentityMap keys and `dynamodb:UpdateItem` for the pending invitation with its original ID, email
   hash, and issue/expiry timestamps. Grant those write actions only for their respective key families
   with `dynamodb:EnclosingOperation=TransactWriteItems`. Require nonempty, matching `dynamodb:LeadingKeys`.
-  Keep `Scan`, `Query`, `DeleteItem`, and standalone identity-account writes outside the role.
-  Review both the identity grant and every intersecting explicit boundary deny. The existing family
-  policy simulations do not exercise these transactional permissions. Verify positive and negative
-  operation/table/key combinations and the real deployed write.
+  The existing AuthRole gains the single `AuthAccountProvisioning` inline policy.
+  The boundary scopes the shared item actions to the two existing tables and applies per-table,
+  per-action key checks. Separate explicit denies block missing or out-of-family keys and standalone
+  identity-account writes. The global action ceiling still blocks `Scan`, `Query`, `DeleteItem`,
+  table administration, and Cognito administration. AuthTransaction access and log-stream writes
+  remain scoped to their existing table/family and log group.
+  The AWS IAM simulation matched 47 effective role decisions and 31 KMS boundary decisions.
+  The runtime proof still requires a real transaction through the deployed role.
   [AWS transaction IAM](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 - Both WP-008 tables use the AWS-managed DynamoDB key `bb9ab842-cdc6-41d7-97e0-cd108b8d14fd`.
-  Extend the v3 boundary's `kms:Decrypt` table context to include `shelfstate-v4-dev-identity-account`
-  alongside `shelfstate-v4-dev-session-auth`. Keep the exact subscriber account and regional
-  `dynamodb.us-west-2.amazonaws.com` forwarding condition and deny all other keys, contexts, and
-  KMS actions. Preserve Lambda environment decryption on `733c67fd-8f34-489d-8927-909986e76955`
-  with the exact existing function ARN context. Verify both table key bindings and the managed
-  key policies at deployment preflight.
+  The boundary candidate admits only `kms:Decrypt` via `dynamodb.us-west-2.amazonaws.com`,
+  subscriber `710058944513`, and either exact table-name context
+  `shelfstate-v4-dev-identity-account` or `shelfstate-v4-dev-session-auth`.
+  It preserves startup decryption on `733c67fd-8f34-489d-8927-909986e76955` with
+  `aws:lambda:FunctionArn=arn:aws:lambda:us-west-2:710058944513:function:shelfstate-v4-dev-auth`.
+  The AWS-managed key policies provide the service authorizations. Verify both table key bindings
+  and the managed key-policy conditions during read-only deployment preflight.
+  The candidate boundary SHA-256 is `54b6d65f6a284f99bf614be746c3187e6d781c36cfb22544eb5da443e266f7a8`.
+  Its compact size is 5,693 of 6,144 characters. Role inline policies total 1,217 of 10,240.
   [DynamoDB encryption context](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/encryption.usagenotes.html)
-- Future deployment needs the reviewed ZIP and an exact `SHELFSTATE_IDENTITY_ACCOUNT_TABLE`
-  binding on the existing dev Lambda, plus the narrow runtime grant and boundary version.
-  Preserve the session/auth table, logging, provider, routes and infrastructure. Review the
-  CloudFormation authority for the exact Lambda update and assigned runtime policy.
-  Prove initialization once with the inert event returning generic HTTP 404 and zero writes.
+- The retained ZIP SHA-256 is `9f23a20e5f8d0df374be200c5d8dbbe468bdf360af618a7d8c0f094ea8eaa2ae`.
+  The locked dependency closure and extracted application bytes matched the accepted source.
+  The retained artifact returned the expected generic HTTP 404 on an offline inert startup event.
+  Publish those exact bytes only under separate approval, to
+  `cdk-hnb659fds-assets-710058944513-us-west-2/wp011/<sha256>.zip`, and verify the object version and digest.
+- Prepare one `UPDATE` with the existing stack and role, the pinned S3 object version, the prior
+  bootstrap parameter, and `CAPABILITY_NAMED_IAM`. The two permitted in-place changes are
+  AuthFunction `Code` and `Environment` (adding `SHELFSTATE_IDENTITY_ACCOUNT_TABLE=shelfstate-v4-dev-identity-account`)
+  and AuthRole `Policies` (adding `AuthAccountProvisioning`). The accepted physical map, other
+  properties, and both complete templates are checked before execution.
+  West v14 and WestEdge v13 already cover the existing Lambda update, role inline-policy rollback,
+  and versioned asset reads. Their sizes are 5,924 and 5,627 of 6,144 characters. East v6 stays in place.
+  The west prepare-only caller window is scoped to `wp011-<template digest>`. Close it after preparation.
+  Review every page of the stored change set and require exactly two property modifications with
+  `Replacement=False`. Bind later execute authority to its full ID and leave the east window closed.
+- Before authorized execution, verify and activate the reviewed boundary version independently.
+  Keep browser traffic out of the mutation and rollback window because CloudFormation updates
+  Lambda configuration and code sequentially. Close execute authority at terminal status.
+  Read back the exact Lambda code and bindings, the role policy and default boundary, and the
+  complete physical map. Perform one real inert initialization with generic HTTP 404 and zero
+  writes before the live fixture test. If rollback restores WP-010, verify its code and configuration
+  before any separately authorized restoration of boundary v3.
+  [Lambda update sequencing](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lambda-function.html)
 - For the live exercise, seed one pending invite for a confirmed, verified synthetic Cognito identity
   and one expired invite for a second verified synthetic identity. Record both exact invite keys,
   subjects and fixture IDs. Start two separately bound browser attempts for the first identity and
   complete their callbacks as close together as possible. Verify both redirect and read the one
-  exact mapping, Account UUID, default role and invitation consumption. Distinguish observed
-  DynamoDB contention from convergence when callback overlap cannot be established. For the second
+  exact mapping, Account UUID, default role and single invitation consumption. Each successful write
+  requires the same mapping key to be absent, so another Account cannot commit through the same
+  transaction. Compare request timing and any available scoped service evidence for actual overlap.
+  Distinguish observed contention from convergence when overlap cannot be established. For both
+  callbacks, check that the response clears only the transient binding cookie and issues no
+  application-session cookie. Confirm the deployed role explicitly denies `SESSION#*` writes,
+  and use only exact, read-only evidence to verify session absence when a specific key is known.
+  For the second
   identity, require generic denial, absence of its exact mapping and preservation of its expired
   invitation. Keep only transaction digests and sanitized observations.
-- Under separate cleanup authority, use the recorded Cognito users, hashed AuthTransaction keys,
-  invitation IDs and exact Account and IdentityMap keys. Delete the matched Account and mapping
-  together with conditions on the fixture identity. Verify exact-key and Cognito-user absence.
-  Avoid scans and production access.
+- Under separate cleanup authority, verify each recorded Cognito user against its exact pool and
+  subject. Match AuthTransaction keys to the recorded digests and creation times. Condition
+  invitation deletion on its fixture ID, state and key. Delete the Account and IdentityMap
+  together with conditions on the fixture userId and issuer/subject digest. Verify absence with
+  exact-key and Cognito-user reads. Avoid scans and production access.

@@ -11,10 +11,10 @@ import { resolveEnvironmentConfig } from "../infrastructure/lib/environment.mjs"
 import { validateLocalApiAssembly } from "../infrastructure/lib/template-guards.mjs";
 import { callerWindowCap, executionPolicies, target } from "../infrastructure/bootstrap/initialization.mjs";
 import {
-  ACCOUNT_PROVISIONING_PREPARE_SCHEMA, ACCOUNT_PROVISIONING_REVIEW_SCHEMA, DEPLOYED_OAUTH_ASSET,
+  ACCOUNT_PROVISIONING_DEPENDENCY_REVIEW_SCHEMA, ACCOUNT_PROVISIONING_PREPARE_SCHEMA, ACCOUNT_PROVISIONING_REVIEW_SCHEMA, DEPLOYED_OAUTH_ASSET,
   AUTH_TYPES, OAUTH_API_PREPARATION_SCHEMA, OAUTH_API_REVIEW_SCHEMA, assertOAuthApiTemplate,
   assertAccountProvisioningResourceIdentities, assertAccountProvisioningUpdate,
-  validateAccountProvisioningPreparation, validateAccountProvisioningReview,
+  validateAccountProvisioningDependencyReview, validateAccountProvisioningPreparation, validateAccountProvisioningReview,
   validateOAuthApiClosure, validateOAuthApiPreparation, validateOAuthApiReview,
 } from "../infrastructure/bootstrap/oauth-api-contract.mjs";
 import {
@@ -539,6 +539,97 @@ test("WP-011 requires an exact versioned asset, accepted live stack and two nonr
   }
   assertAccountProvisioningResourceIdentities(bundle.preflight.physicalResources);
   assert.throws(() => validateAccountProvisioningPreparation(preparation, hashObject(preparation), { ...bundle, assetBytes: Buffer.from("wrong ZIP") }));
+});
+
+function dependencyReviewEvidence() {
+  const base = provisioningEvidence();
+  const physicalResources = structuredClone(base.bundle.preflight.physicalResources);
+  function detail(name, cause, recreation = "Never") {
+    return {
+      Target: { Attribute: "Properties", Name: name, RequiresRecreation: recreation },
+      ...(cause ? { Evaluation: "Dynamic", ChangeSource: "ResourceAttribute", CausingEntity: cause }
+        : { Evaluation: "Static", ChangeSource: "DirectModification" }),
+    };
+  }
+  function modify(logicalId, details, replacement = "False") {
+    return {
+      action: "Modify", replacement, logicalId, type: physicalResources[logicalId].type,
+      physicalId: physicalResources[logicalId].id, scope: ["Properties"], details,
+    };
+  }
+  const changeSet = { ...base.changeSet, physicalResources, changes: [
+    modify("AuthCallbackInvokePermission", [detail("FunctionName", "AuthFunction.Arn", "Always")], "Conditional"),
+    modify("AuthFunction", [detail("Code"), detail("Role", "AuthRole.Arn"), detail("Environment")]),
+    modify("AuthIntegration", [detail("IntegrationUri", "AuthFunction.Arn")]),
+    modify("AuthLoginInvokePermission", [detail("FunctionName", "AuthFunction.Arn", "Always")], "Conditional"),
+    modify("AuthRole", [detail("Policies")]),
+  ] };
+  return { ...base, changeSet, review: {
+    ...base.review, schema: ACCOUNT_PROVISIONING_DEPENDENCY_REVIEW_SCHEMA, changeSetSha256: hashObject(changeSet),
+  } };
+}
+
+test("WP-011 dependency review identifies only the two conditional permissions and requires a separate authorization pin", () => {
+  const { preparation, bundle, changeSet, review } = dependencyReviewEvidence();
+  const inspect = authorization => validateAccountProvisioningDependencyReview(review, hashObject(review), preparation, bundle, changeSet, authorization);
+  const result = inspect();
+  assert.equal(result.status, "CONDITIONAL_PERMISSION_REPLACEMENT_AUTHORIZATION_REQUIRED");
+  assert.equal(result.executionRequest, undefined);
+  assert.deepEqual(result.requiredAuthorization, {
+    changeSetId: changeSet.id, changeSetSha256: hashObject(changeSet), conditionalPermissionReplacements: [
+      { logicalId: "AuthCallbackInvokePermission", physicalId: changeSet.physicalResources.AuthCallbackInvokePermission.id },
+      { logicalId: "AuthLoginInvokePermission", physicalId: changeSet.physicalResources.AuthLoginInvokePermission.id },
+    ],
+  });
+  const approval = result.requiredAuthorization;
+  const authorization = { approval, trustedApprovalSha256: hashObject(approval) };
+  assert.deepEqual(inspect(authorization).executionRequest, {
+    StackName: AUTH_STACK_ARN, ChangeSetName: changeSet.id, DisableRollback: false,
+  });
+  assert.throws(() => inspect({ ...authorization, trustedApprovalSha256: hashObject(review) }), /authorization pin mismatch/);
+  for (const amend of [
+    a => { a.changeSetId += "-other"; },
+    a => { a.changeSetSha256 = hashObject(review); },
+    a => { a.conditionalPermissionReplacements[0].physicalId = "different-statement"; },
+    a => { a.conditionalPermissionReplacements.pop(); },
+  ]) {
+    const changed = structuredClone(approval);
+    amend(changed);
+    assert.throws(() => inspect({ approval: changed, trustedApprovalSha256: hashObject(changed) }), /scope differs/);
+  }
+  const legacy = { ...review, schema: ACCOUNT_PROVISIONING_REVIEW_SCHEMA };
+  assert.throws(() => validateAccountProvisioningReview(legacy, hashObject(legacy), preparation, bundle, changeSet));
+});
+
+test("WP-011 dependency review rejects definite replacements, direct changes to dependents and substitutions", () => {
+  const { preparation, bundle, changeSet, review } = dependencyReviewEvidence();
+  for (const mutate of [
+    c => { c.changes[0].replacement = "True"; },
+    c => { c.changes[0].replacement = "False"; },
+    c => { c.changes[0].details[0].Evaluation = "Static"; },
+    c => { c.changes[0].details[0].ChangeSource = "DirectModification"; delete c.changes[0].details[0].CausingEntity; },
+    c => { c.changes[0].details[0].CausingEntity = "HealthFunction.Arn"; },
+    c => { c.changes[0].details[0].Target.RequiresRecreation = "Never"; },
+    c => { c.changes[0].physicalId = "other-permission"; },
+    c => { c.changes[1].details.pop(); },
+    c => { c.changes[2].details.push(structuredClone(c.changes[4].details[0])); },
+    c => { c.changes[2].scope = ["Tags"]; },
+    c => { c.changes.push({ ...c.changes[2], logicalId: "HealthFunction" }); },
+    c => { c.changes[2].action = "Add"; },
+    c => { c.changes[2].action = "Remove"; },
+    c => { delete c.changes[2].details; },
+    c => { c.physicalResources.HealthFunction.id = "other-health"; },
+    c => { delete c.physicalResources.AuthLoginRoute; },
+    c => { c.storedTemplate.Resources.AuthIntegration.Properties.IntegrationUri = AUTH_FUNCTION_ARN; },
+    c => { c.storedTemplate.Resources.AuthLoginInvokePermission.Properties.SourceAccount = "111111111111"; },
+    c => { c.recordedRequest.RoleARN = AUTH_ROLE_ARN; },
+    c => { c.rollbackConfiguration.MonitoringTimeInMinutes = 5; },
+  ]) {
+    const changed = structuredClone(changeSet);
+    mutate(changed);
+    const pin = { ...review, changeSetSha256: hashObject(changed) };
+    assert.throws(() => validateAccountProvisioningDependencyReview(pin, hashObject(pin), preparation, bundle, changed));
+  }
 });
 
 test("WP-011 steady policies cover the exact auth update with distinct closed, prepare and execute windows", () => {

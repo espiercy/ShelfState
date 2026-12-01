@@ -11,7 +11,7 @@ import { addEdgeWaf } from "./edge-waf.mjs";
 import { addIdentitySessionPersistence } from "./identity-session.mjs";
 import { addDevCognitoLogin } from "./cognito-login.mjs";
 import { addOAuthApi } from "./oauth-api.mjs";
-import { AUTH_ACCOUNT, oauthCode } from "../bootstrap/oauth-api-model.mjs";
+import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, oauthCode } from "../bootstrap/oauth-api-model.mjs";
 
 import { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
 export { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
@@ -34,6 +34,7 @@ function stackEnvironment(config, region) {
 export function createEnvironmentTopology(app, config, options = {}) {
   assert.ok(Object.keys(options).every(key => ["implementationPhase", "initializationPhase", "initializationBindings"].includes(key)), "Unsupported topology option");
   const phase = options.initializationPhase;
+  const oauthPhase = phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE;
   const implementationPhase = options.implementationPhase;
   assert.ok(!(phase && implementationPhase), "Initialization and implementation phases cannot be combined");
   if (implementationPhase !== undefined) {
@@ -47,13 +48,13 @@ export function createEnvironmentTopology(app, config, options = {}) {
   }
   if (phase === "edge-static") assertStaticEdgeBindings(options.initializationBindings, config.accountId);
   else if (phase === "edge-routing") assertEdgeRoutingBindings(options.initializationBindings, config.accountId);
-  else if (phase === "oauth-api") {
+  else if (oauthPhase) {
     assert.equal(config.accountId, AUTH_ACCOUNT);
-    oauthCode(options.initializationBindings);
+    oauthCode(options.initializationBindings, phase);
   } else assert.ok(!Object.hasOwn(options, "initializationBindings"), "External bindings require a supported phase");
   if (phase !== undefined) {
     assert.equal(config.environmentName, "dev", "Initialization resources are dev-only");
-    assert.ok(["api-parent", "api-children", "oauth-api", "certificate", "edge-static", "edge-routing", "edge-waf"].includes(phase), "Unsupported initialization phase");
+    assert.ok(oauthPhase || ["api-parent", "api-children", "certificate", "edge-static", "edge-routing", "edge-waf"].includes(phase), "Unsupported initialization phase");
     assert.match(config.accountId ?? "", /^\d{12}$/, "Explicit local account binding required; no AWS discovery");
     assert.equal(config.primaryRegion, "us-west-2");
     assert.equal(config.edgeCertificateRegion, "us-east-1");
@@ -91,13 +92,13 @@ export function createEnvironmentTopology(app, config, options = {}) {
     }
 
     stacks.set(definition.key, stack);
-    if (definition.key === "library-api" && ["api-parent", "api-children", "oauth-api"].includes(phase)) {
-      const apiPhase = phase === "oauth-api" ? "api-children" : phase;
+    if (definition.key === "library-api" && (oauthPhase || ["api-parent", "api-children"].includes(phase))) {
+      const apiPhase = oauthPhase ? "api-children" : phase;
       stack.templateOptions.description = "ShelfState V4 dev library-api (WP-007 local preparation)";
       stack.templateOptions.metadata.ShelfState.WorkPackage = "WP-007";
       stack.templateOptions.metadata.ShelfState.InitializationPhase = apiPhase;
       const api = addLibraryApi(stack, config, apiPhase);
-      if (phase === "oauth-api") addOAuthApi(stack, api, options.initializationBindings);
+      if (oauthPhase) addOAuthApi(stack, api, options.initializationBindings, phase);
     }
     if (definition.key === "edge-certificate" && phase === "certificate") {
       stack.templateOptions.description = "ShelfState V4 dev edge-certificate (WP-007 local preparation)";

@@ -4,7 +4,7 @@ import { deploymentPolicy, REGIONS, QUALIFIER, westExecutionPolicy, eastExecutio
 import { equal, hashObject, object } from "../../scripts/release/schema.mjs";
 import { COGNITO_LOGIN_ACTION_INVENTORY, cognitoLoginExecutionStatements } from "./cognito-login-authority.mjs";
 import { oauthApiExecutionStatements } from "./oauth-api-authority.mjs";
-import { AUTH_ACCOUNT, AUTH_STACK_ARN, AUTH_WEST_BASELINE } from "./oauth-api-model.mjs";
+import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_STACK_ARN, AUTH_WEST_BASELINE, AUTH_WEST_STEADY } from "./oauth-api-model.mjs";
 import {
   COGNITO_LOGIN_TYPES, assertCognitoLoginPhysicalArn, assertCognitoLoginPoolArn, cognitoLoginDomainPrefix,
 } from "./cognito-login-contract.mjs";
@@ -17,6 +17,7 @@ export const PHASES = Object.freeze({
   "api-parent": { region: "us-west-2", capability: "library-api" },
   "api-children": { region: "us-west-2", capability: "library-api" },
   "oauth-api": { region: "us-west-2", capability: "library-api" },
+  [ACCOUNT_PROVISIONING_PHASE]: { region: "us-west-2", capability: "library-api" },
   certificate: { region: "us-east-1", capability: "edge-certificate" },
   "identity-session": { region: "us-west-2", capability: "identity-session" },
   "cognito-login": { region: "us-west-2", capability: "cognito-login" },
@@ -70,10 +71,13 @@ export const ACTION_INVENTORY = Object.freeze([
 
 export function target(account, phase) {
   assert.match(account, /^\d{12}$/); assert.ok(Object.hasOwn(PHASES, phase), "Unknown initialization phase");
-  if (phase === "oauth-api") assert.equal(account, AUTH_ACCOUNT, "WP-010 is bound to the accepted development account");
+  if (phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE) {
+    assert.equal(account, AUTH_ACCOUNT, "Authentication deployment is bound to the accepted development account");
+  }
   const { region, capability } = PHASES[phase];
   const name = `shelfstate-v4-dev-${capability}`;
-  return { account, phase, region, name, stackArn: `arn:aws:cloudformation:${region}:${account}:stack/${name}/*`,
+  return { account, phase, region, name, stackArn: phase === ACCOUNT_PROVISIONING_PHASE
+    ? AUTH_STACK_ARN : `arn:aws:cloudformation:${region}:${account}:stack/${name}/*`,
     executionRole: `arn:aws:iam::${account}:role/cdk-${QUALIFIER}-cfn-exec-role-${account}-${region}` };
 }
 function id(value) { assert.equal(typeof value, "string"); assert.match(value, /^[A-Za-z0-9-]{1,64}$/, "Exact physical ID required"); return value; }
@@ -92,6 +96,7 @@ export function generatedAuthority(account, phase, mode, bindings = {}) {
   const t = target(account, phase); assert.ok(["initialization", "steady"].includes(mode));
   if (phase === "cognito-login") return doc(cognitoLoginExecutionStatements(account, mode, bindings).flat());
   if (phase === "oauth-api") return doc(oauthApiExecutionStatements(account, mode, bindings).flat());
+  assert.notEqual(phase, ACCOUNT_PROVISIONING_PHASE, "WP-011 has no new execution-role statements");
   const initial = mode === "initialization", statements = [];
   if (phase === "identity-session") {
     const identityStatements = identitySessionExecutionStatements(account);
@@ -200,6 +205,13 @@ function identitySessionSteadyExecutionPolicies(account, bindings) {
 // never overlaid. Previously completed phases enter only as exact steady grants.
 export function executionPolicies(account, phase, mode, bindings, retainedPhases = []) {
   const t = target(account, phase);
+  if (phase === ACCOUNT_PROVISIONING_PHASE) {
+    assert.equal(mode, "steady", "WP-011 updates existing resources under steady authority");
+    assert.equal(retainedPhases.length, 0, "WP-011 reuses only the exact deployed partitions");
+    const deployed = executionPolicies(account, "oauth-api", "steady", bindings);
+    equal(deployed.map(hashObject), AUTH_WEST_STEADY, "WP-011 requires the accepted West v14 and WestEdge v13 documents");
+    return deployed;
+  }
   if (phase === "oauth-api") {
     assert.equal(retainedPhases.length, 0, "WP-010 retains the complete deployed west baseline");
     const baseline = executionPolicies(account, "cognito-login", "steady", bindings);
@@ -281,9 +293,10 @@ export function executionPolicies(account, phase, mode, bindings, retainedPhases
 export function callerWindowCap(account, phase, regionalRole, changeSetName, state, executionBinding) {
   const t = target(account, phase); assert.ok(REGIONS.includes(regionalRole));
   const cognitoPhase = phase === "cognito-login";
-  const oauthPhase = phase === "oauth-api";
+  const provisioningPhase = phase === ACCOUNT_PROVISIONING_PHASE;
+  const oauthPhase = phase === "oauth-api" || provisioningPhase;
   const bounded = cognitoPhase || oauthPhase;
-  const prefix = oauthPhase ? "wp010" : cognitoPhase ? "wp009" : phase === "identity-session" ? "wp008" : "wp007";
+  const prefix = provisioningPhase ? "wp011" : oauthPhase ? "wp010" : cognitoPhase ? "wp009" : phase === "identity-session" ? "wp008" : "wp007";
   assert.match(changeSetName, new RegExp(`^${prefix}-[a-f0-9]{64}$`));
   assert.ok(["prepare", "execute", "closed"].includes(state));
   if (regionalRole !== t.region || state === "closed") return doc([
@@ -353,6 +366,7 @@ export function closureDecision(status, phase) {
 
 export function assertClosure(evidence, expectedResources, phase, account) {
   assert.notEqual(phase, "oauth-api", "WP-010 requires validateOAuthApiClosure");
+  assert.notEqual(phase, ACCOUNT_PROVISIONING_PHASE, "WP-011 requires its update preservation check");
   object(evidence, ["status", "resources", "narrowedPolicyMatches", "effectiveReadbackMatches", "otherWindowOpen"]);
   assert.equal(closureDecision(evidence.status, phase), "VERIFY_COMPLETE_ID_MAP_THEN_NARROW_AND_READ_BACK", "Not terminal successful initialization");
   equal(evidence.resources, expectedResources, "Complete independently verified physical map required");

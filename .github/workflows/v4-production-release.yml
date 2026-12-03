@@ -101,7 +101,7 @@ jobs:
           SHELFSTATE_AWS_ACCOUNT_ID: "${{ secrets.SHELFSTATE_AWS_ACCOUNT_ID }}"
           SHELFSTATE_DEPLOY_ROLE_ARN: "${{ secrets.SHELFSTATE_DEPLOY_ROLE_ARN }}"
         run: "node v4/scripts/release/controller.mjs cross-environment-denial"
-      - uses: "aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd"
+      - uses: "aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5"
         with:
           role-to-assume: "${{ steps.binding.outputs.roleArn }}"
           aws-region: "us-west-2"

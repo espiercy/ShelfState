@@ -29,7 +29,7 @@
     "verify": "npm test && npm run test:contract && npm run test:security && npm run test:design && npm run test:release && npm run test:persistence && npm run test:oauth && npm run infra:test && npm run infra:synth && npm run infra:synth:wp008 && npm run infra:preview && npm run build"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "3.1179.0",
+    "@aws-sdk/client-dynamodb": "3.1180.0",
     "@aws-sdk/lib-dynamodb": "3.1179.0",
     "aws-cdk-lib": "2.273.0",
     "constructs": "10.8.1",

@@ -37,6 +37,8 @@ export function createApplicationSessions({ sessions, accounts, now = () => new 
         idleExpiresAt: new Date(created.getTime() + SESSION_IDLE_MILLISECONDS).toISOString(),
         serverTokenBundle,
         sessionIdentifier,
+        // Preserve the version observed by the callback. Authorization checks
+        // the current account version even when issuance races global logout.
         sessionVersion: account.sessionVersion,
         userId: account.userId,
       }));
@@ -52,7 +54,7 @@ export function createApplicationSessions({ sessions, accounts, now = () => new 
       return { userId: account.userId, role: account.role };
     },
 
-    async logout({ sessionIdentifier, csrfToken }) {
+    async logout({ sessionIdentifier, csrfToken, allSessions = false }) {
       const authenticated = await authenticate(sessionIdentifier);
       if (!authenticated) return "unauthenticated";
       const { session } = authenticated;
@@ -60,7 +62,9 @@ export function createApplicationSessions({ sessions, accounts, now = () => new 
         || !timingSafeEqual(Buffer.from(hashOpaqueIdentifier(csrfToken), "hex"), Buffer.from(session.csrfTokenHash, "hex"))) {
         return "forbidden";
       }
-      const revoked = await sessions.deleteSession({ session, now: now() });
+      const revoked = allSessions
+        ? await accounts.incrementSessionVersion({ userId: session.userId, expectedVersion: session.sessionVersion })
+        : await sessions.deleteSession({ session, now: now() });
       return revoked ? "revoked" : "unauthenticated";
     },
   });

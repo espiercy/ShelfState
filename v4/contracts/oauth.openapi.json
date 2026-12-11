@@ -414,6 +414,27 @@
           "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
         }
       }
+    },
+    "/api/v1/auth/logout-all": {
+      "post": {
+        "operationId": "logoutAllDevelopmentSessions",
+        "summary": "Revoke all application sessions for the authenticated account",
+        "description": "Send no request body. An atomic account version increment invalidates all previously issued application sessions on their next authorization check. Sign in again to obtain a valid session.",
+        "security": [{ "applicationSession": [], "sessionCsrf": [] }],
+        "parameters": [{ "$ref": "#/paths/~1api~1v1~1auth~1logout/post/parameters/0" }],
+        "responses": {
+          "204": {
+            "description": "Account session version advanced and initiating browser cookies expired",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "Set-Cookie": { "$ref": "#/paths/~1api~1v1~1auth~1logout/post/responses/204/headers/Set-Cookie" }
+            }
+          },
+          "401": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/401" },
+          "403": { "$ref": "#/paths/~1api~1v1~1auth~1logout/post/responses/403" },
+          "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
+        }
+      }
     }
   },
   "components": {

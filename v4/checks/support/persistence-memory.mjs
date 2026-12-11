@@ -56,6 +56,12 @@ export function createMemoryPort() {
     }
     if (operation === "UpdateItem") {
       const values = input.ExpressionAttributeValues;
+      if (input.UpdateExpression === "SET #version = #version + :one") {
+        if (!item || item.itemType !== values[":account"] || item.userId !== values[":user"]
+          || item.status !== values[":active"] || item.sessionVersion !== values[":expected"]) throw conditionalFailure();
+        item.sessionVersion += values[":one"];
+        return {};
+      }
       if (!item || item.status !== values[":pending"] || item.expiresAt <= values[":now"]
         || item.createdAt > values[":now"] || item.browserBindingHash !== values[":binding"]) {
         throw conditionalFailure();

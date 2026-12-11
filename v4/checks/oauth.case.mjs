@@ -13,12 +13,12 @@ import { createIdentityAccountRepository, PersistenceConflictError } from "../ba
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
 import { DEV_COGNITO_LOGIN } from "../contracts/cognito-login.mjs";
 import {
-  createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashIdentitySubject, hashOpaqueIdentifier,
+  accountKey, createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashIdentitySubject, hashOpaqueIdentifier,
   invitationKey, normalizeInvitationEmail, parseAuthTransaction, parseInvitation, sessionKey,
 } from "../contracts/identity-session.mjs";
 import {
   APPLICATION_ORIGIN, AUTH_BINDING_COOKIE, CALLBACK_PATH, CSRF_COOKIE, CSRF_HEADER,
-  CURRENT_SESSION_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE,
+  CURRENT_SESSION_PATH, GLOBAL_LOGOUT_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE,
 } from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
@@ -75,8 +75,7 @@ function assertFailure(reply, statusCode = 400) {
   });
 }
 
-function createFixture({ resolveAccount = async () => ACCOUNT } = {}) {
-  const memory = createMemoryPort();
+function createFixture({ resolveAccount = async () => ACCOUNT, memory = createMemoryPort(), accounts } = {}) {
   const state = {
     now: CLOCK,
     grant: undefined,
@@ -148,7 +147,7 @@ function createFixture({ resolveAccount = async () => ACCOUNT } = {}) {
     authTransactions,
     applicationSessions: createApplicationSessions({
       sessions: authTransactions,
-      accounts: {
+      accounts: accounts ?? {
         async getAccount(userId) {
           assert.equal(userId, USER_ID);
           state.now += state.accountReadDelay ?? 0;
@@ -285,6 +284,24 @@ function logoutEvent(cookie, csrfToken, origin = APPLICATION_ORIGIN) {
   };
 }
 
+function globalLogoutEvent({ cookie, csrfToken }) {
+  return { ...logoutEvent(cookie, csrfToken), rawPath: GLOBAL_LOGOUT_PATH };
+}
+
+async function createGlobalLogoutFixture({ beforeAccountWrite, sessionVersion = 0 } = {}) {
+  const memory = createMemoryPort();
+  const accounts = createIdentityAccountRepository({
+    tableName: IDENTITY_TABLE,
+    async execute(operation, input) {
+      if (operation === "UpdateItem") await beforeAccountWrite?.();
+      return memory.execute(operation, input);
+    },
+  });
+  await accounts.createAccount({ ...createAccount({ createdAt: timestamp(0), userId: USER_ID }), sessionVersion });
+  const fixture = createFixture({ memory, accounts, resolveAccount: () => accounts.getAccount(USER_ID) });
+  return { ...fixture, accounts };
+}
+
 test("WP-012 creates a fresh hashed session and exposes only the current account principal", async () => {
   const f = createFixture();
   const first = await signInSession(f);
@@ -417,6 +434,126 @@ test("WP-012 logout storage errors preserve cookies and withhold secrets from re
   assert.deepEqual(JSON.parse(result.body), { code: "SESSION_UNAVAILABLE", message: "Session unavailable." });
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
   assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [cookie]))).statusCode, 200);
+});
+
+test("WP-012 global logout advances only the authenticated account version and invalidates retained sessions", async () => {
+  const f = await createGlobalLogoutFixture({ sessionVersion: 4 });
+  const otherUserId = "33333333-3333-4333-8333-333333333333";
+  const other = await f.accounts.createAccount({ ...createAccount({ createdAt: timestamp(0), userId: otherUserId }), sessionVersion: 9 });
+  const first = await signInSession(f);
+  const second = await signInSession(f);
+  const originalAccount = await f.accounts.getAccount(USER_ID);
+  const request = {
+    ...globalLogoutEvent(first),
+    rawQueryString: new URLSearchParams({ userId: otherUserId, role: "ADMIN", sessionVersion: "9" }).toString(),
+    body: JSON.stringify({ userId: otherUserId, role: "ADMIN", sessionVersion: 9 }),
+  };
+
+  const reply = await f.handler(request);
+  assert.equal(reply.statusCode, 204);
+  assert.equal(reply.headers["Cache-Control"], "no-store");
+  assert.equal(reply.body, "");
+  assert.deepEqual(reply.cookies, [
+    SESSION_COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+    CSRF_COOKIE + "=; Path=/; Max-Age=0; Secure; SameSite=Lax",
+  ]);
+  assert.deepEqual(await f.accounts.getAccount(USER_ID), { ...originalAccount, sessionVersion: 5 });
+  assert.deepEqual(await f.accounts.getAccount(otherUserId), other);
+  for (const session of [first, second]) {
+    assert.ok(f.memory.items.has("auth-table\u0000" + session.pk));
+    assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [session.cookie]))).statusCode, 401);
+  }
+  assert.equal((await f.handler(globalLogoutEvent(second))).statusCode, 401);
+  const writes = f.memory.calls.filter(({ operation, input }) => operation === "UpdateItem" && input.TableName === IDENTITY_TABLE);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].input.Key, { pk: accountKey(USER_ID) });
+  assert.equal(writes[0].input.ConditionExpression, "#type = :account AND #user = :user AND #status = :active AND #version = :expected");
+  assert.equal(writes[0].input.UpdateExpression, "SET #version = #version + :one");
+  assert.equal(writes[0].input.ExpressionAttributeValues[":expected"], 4);
+  assert.ok(!f.memory.calls.some(({ operation }) => operation === "DeleteItem"));
+});
+
+test("WP-012 global logout shares POST, exact Origin, session and CSRF enforcement", async () => {
+  const f = await createGlobalLogoutFixture();
+  const active = await signInSession(f);
+  const request = globalLogoutEvent(active);
+  assert.equal((await f.handler({ ...request, requestContext: { http: { method: "GET" } } })).statusCode, 404);
+  assert.equal((await f.handler({ ...request, cookies: [] })).statusCode, 401);
+  for (const headers of [{ [CSRF_HEADER]: active.csrfToken }, { ...request.headers, origin: "https://codecorax.com" },
+    { origin: APPLICATION_ORIGIN }, { ...request.headers, [CSRF_HEADER]: generateOpaqueIdentifier() }]) {
+    const reply = await f.handler({ ...request, headers });
+    assert.equal(reply.statusCode, 403);
+    assert.equal(reply.cookies, undefined);
+  }
+
+  const key = IDENTITY_TABLE + "\u0000" + accountKey(USER_ID);
+  const account = f.memory.items.get(key);
+  for (const status of ["DISABLED", "PENDING_DELETION"]) {
+    f.memory.items.set(key, { ...account, status });
+    assert.equal((await f.handler(request)).statusCode, 401);
+  }
+  f.memory.items.set(key, account);
+  f.state.now = CLOCK + 7 * DAY;
+  assert.equal((await f.handler(request)).statusCode, 401);
+  assert.equal((await f.accounts.getAccount(USER_ID)).sessionVersion, 0);
+  assert.ok(!f.memory.calls.some(({ operation, input }) => operation === "UpdateItem" && input.TableName === IDENTITY_TABLE));
+});
+
+test("WP-012 a sign-in writing during global logout cannot authorize with the old account version", async () => {
+  const f = await createGlobalLogoutFixture();
+  const first = await signInSession(f);
+  const issueReached = Promise.withResolvers();
+  const finishIssue = Promise.withResolvers();
+  f.state.beforeSessionOperation = async operation => {
+    if (operation !== "PutItem") return;
+    f.state.beforeSessionOperation = undefined;
+    issueReached.resolve();
+    await finishIssue.promise;
+  };
+  const racingSignIn = signInSession(f);
+  await issueReached.promise;
+  try {
+    assert.equal((await f.handler(globalLogoutEvent(first))).statusCode, 204);
+  } finally {
+    finishIssue.resolve();
+  }
+
+  const stale = await racingSignIn;
+  assert.equal(stale.item.sessionVersion, 0);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [stale.cookie]))).statusCode, 401);
+  const fresh = await signInSession(f);
+  assert.equal(fresh.item.sessionVersion, 1);
+  const current = await f.handler(event(CURRENT_SESSION_PATH, "", [fresh.cookie]));
+  assert.equal(current.statusCode, 200);
+  assert.deepEqual(JSON.parse(current.body), { userId: USER_ID, role: "USER" });
+});
+
+test("WP-012 concurrent global logout requests advance a given version once", async () => {
+  const bothWritesReached = Promise.withResolvers();
+  let writesReached = 0;
+  const f = await createGlobalLogoutFixture({
+    async beforeAccountWrite() {
+      writesReached++;
+      if (writesReached === 2) bothWritesReached.resolve();
+      await bothWritesReached.promise;
+    },
+  });
+  const first = await signInSession(f);
+  const second = await signInSession(f);
+  const replies = await Promise.all([f.handler(globalLogoutEvent(first)), f.handler(globalLogoutEvent(second))]);
+  assert.deepEqual(replies.map(({ statusCode }) => statusCode).sort(), [204, 401]);
+  assert.equal(replies.find(({ statusCode }) => statusCode === 401).cookies, undefined);
+  assert.equal((await f.accounts.getAccount(USER_ID)).sessionVersion, 1);
+});
+
+test("WP-012 global logout fails closed when the account version cannot be incremented safely", async () => {
+  const f = await createGlobalLogoutFixture({ sessionVersion: Number.MAX_SAFE_INTEGER });
+  const session = await signInSession(f);
+  const reply = await f.handler(globalLogoutEvent(session));
+  assert.equal(reply.statusCode, 503);
+  assert.equal(reply.cookies, undefined);
+  assert.equal((await f.accounts.getAccount(USER_ID)).sessionVersion, Number.MAX_SAFE_INTEGER);
+  assert.ok(!f.memory.calls.some(({ operation, input }) => operation === "UpdateItem" && input.TableName === IDENTITY_TABLE));
 });
 
 test("WP-012 does not issue a session after account resolution crosses the OAuth deadline", async () => {
@@ -697,7 +834,7 @@ test("terminal response handling doesn't log or serialize provider and persisten
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
-test("the Lambda routes verified OAuth through provisioning, session authorization and protected logout", async (t) => {
+test("the Lambda routes verified OAuth through provisioning, session authorization and both protected logouts", async (t) => {
   const f = createFixture();
   const fixedNow = Math.floor(Date.now() / 1000);
   f.state.claims = { iat: fixedNow, exp: fixedNow + 300 };
@@ -771,6 +908,21 @@ test("the Lambda routes verified OAuth through provisioning, session authorizati
     assert.equal(revoke.input.Key.pk, sessionKey(cookie.slice(SESSION_COOKIE.length + 1)));
     assert.equal((await lambdaHandler(event(CURRENT_SESSION_PATH, "", [cookie]))).statusCode, 401);
     assertFailure(await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]])));
+
+    const next = await lambdaHandler(event(LOGIN_PATH));
+    const nextUrl = new URL(next.headers.Location);
+    f.state.grant = { challenge: nextUrl.searchParams.get("code_challenge"), nonce: nextUrl.searchParams.get("nonce") };
+    const nextQuery = new URLSearchParams({ code: CODE, state: nextUrl.searchParams.get("state") }).toString();
+    const nextLogin = await lambdaHandler(event(CALLBACK_PATH, nextQuery, [next.cookies[0].split(";")[0]]));
+    assert.equal(nextLogin.statusCode, 303);
+    const nextCookie = nextLogin.cookies[1].split(";")[0];
+    const nextToken = nextLogin.cookies[2].split(";")[0].slice(CSRF_COOKIE.length + 1);
+    assert.equal((await lambdaHandler(globalLogoutEvent({ cookie: nextCookie, csrfToken: nextToken }))).statusCode, 204);
+    const globalRevoke = f.memory.calls.at(-1);
+    assert.equal(globalRevoke.operation, "UpdateItem");
+    assert.equal(globalRevoke.input.TableName, IDENTITY_TABLE);
+    assert.equal(globalRevoke.input.Key.pk, accountKey(provision[0].Put.Item.userId));
+    assert.equal((await lambdaHandler(event(CURRENT_SESSION_PATH, "", [nextCookie]))).statusCode, 401);
     assert.equal(f.memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
   } finally {
     for (const [key, value] of Object.entries(previous)) {
@@ -976,10 +1128,10 @@ test("WP-011 recovers the committed account after a transaction conflict and a l
   assert.equal(f.count("IdentityMap"), 1);
 });
 
-test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF and Origin for POST logout", async () => {
+test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF and Origin for both logouts", async () => {
   const raw = await readFile(new URL("../contracts/oauth.openapi.json", import.meta.url), "utf8");
   const spec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGOUT_PATH]);
+  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGOUT_PATH, GLOBAL_LOGOUT_PATH]);
   for (const path of [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH]) assert.deepEqual(Object.keys(spec.paths[path]), ["get"]);
   const current = spec.paths[CURRENT_SESSION_PATH].get;
   assert.deepEqual(current.security, [{ applicationSession: [] }]);
@@ -994,6 +1146,11 @@ test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF an
   assert.equal(logout.parameters[0].required, true);
   assert.equal(logout.parameters[0].schema.const, APPLICATION_ORIGIN);
   assert.deepEqual(Object.keys(logout.responses), ["204", "401", "403", "503"]);
+  assert.deepEqual(Object.keys(spec.paths[GLOBAL_LOGOUT_PATH]), ["post"]);
+  const globalLogout = spec.paths[GLOBAL_LOGOUT_PATH].post;
+  assert.deepEqual(globalLogout.security, logout.security);
+  assert.deepEqual(globalLogout.parameters, [{ $ref: "#/paths/~1api~1v1~1auth~1logout/post/parameters/0" }]);
+  assert.deepEqual(Object.keys(globalLogout.responses), ["204", "401", "403", "503"]);
   assert.equal(spec.paths[LOGIN_PATH].get.parameters[0].schema.enum[0], "/");
   assert.ok(!/id_token|access_token|refresh_token|externalIdentity|pkceVerifier/.test(raw));
 });

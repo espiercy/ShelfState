@@ -24,7 +24,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Repository slices cover application sessions, `GET /api/v1/auth/session`, and CSRF-protected `POST /api/v1/auth/logout`. |
+| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Repository slices cover application sessions, `GET /api/v1/auth/session`, and CSRF-protected `POST /api/v1/auth/logout` and `POST /api/v1/auth/logout-all`. |
 | Repository baseline | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. |
 | Development AWS | WP-011 reached `UPDATE_COMPLETE` after one change-set execution with auth runtime boundary v4. The deployed Lambda smoke check and development HTTPS health check passed. |
 
@@ -35,9 +35,13 @@ Detailed package rules remain in
   checks are enforced server-side. Browser code reads `__Host-shelfstate-v4-csrf` and sends its value
   in `X-CSRF-Token`. Logout verifies the exact development `Origin`, checks the token against the
   current session, deletes that session, and expires both cookies.
+- Global logout uses the same request protections and conditionally increments the authenticated
+  account's `sessionVersion`. Older sessions are rejected by subsequent authorization checks,
+  even while their records remain. A concurrent callback can finish with the older version, which
+  authorization rejects. A fresh sign-in reads the current version.
 - A separately authorized deployment needs API routes and invoke permissions, scoped runtime
-  access to the existing `SESSION#` family, and CloudFront `/api/*` POST support. The current
-  edge configuration allows GET and HEAD on that path.
+  access to the existing `SESSION#` family and the account version update, and CloudFront
+  `/api/*` POST support. The current edge configuration allows GET and HEAD on that path.
 
 - The private WP-010 browser acceptance record is under
   `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`

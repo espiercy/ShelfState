@@ -3,6 +3,7 @@ import {
   accountKey,
   identityMapKey,
   invitationKey,
+  ITEM_TYPES,
   parseAccount,
   parseIdentityMap,
   parseInvitation,
@@ -75,6 +76,30 @@ export function createIdentityAccountRepository({ execute, tableName }) {
 
     async getAccount(userId) {
       return getStrong(execute, tableName, accountKey(userId), parseAccount);
+    },
+
+    async incrementSessionVersion({ userId, expectedVersion }) {
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) {
+        throw new TypeError("Account session version cannot be incremented.");
+      }
+      try {
+        await execute("UpdateItem", {
+          TableName: tableName,
+          Key: { pk: accountKey(userId) },
+          ConditionExpression: "#type = :account AND #user = :user AND #status = :active AND #version = :expected",
+          UpdateExpression: "SET #version = #version + :one",
+          ExpressionAttributeNames: {
+            "#type": "itemType", "#user": "userId", "#status": "status", "#version": "sessionVersion",
+          },
+          ExpressionAttributeValues: {
+            ":account": ITEM_TYPES.ACCOUNT, ":user": userId, ":active": "ACTIVE", ":expected": expectedVersion, ":one": 1,
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error?.name === "ConditionalCheckFailedException") return false;
+        throw error;
+      }
     },
 
     async getIdentityMap(subject) {

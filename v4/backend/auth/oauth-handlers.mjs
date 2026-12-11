@@ -7,6 +7,7 @@ import {
   CSRF_COOKIE,
   CSRF_HEADER,
   CURRENT_SESSION_PATH,
+  GLOBAL_LOGOUT_PATH,
   isLoginReturnPath,
   LOGIN_PATH,
   LOGIN_RETURN_PATHS,
@@ -87,7 +88,8 @@ function requestForbidden() {
 }
 
 function isLogoutRequest(event) {
-  return event?.version === "2.0" && event.rawPath === LOGOUT_PATH && event.requestContext?.http?.method === "POST";
+  return event?.version === "2.0" && event.requestContext?.http?.method === "POST"
+    && (event.rawPath === LOGOUT_PATH || event.rawPath === GLOBAL_LOGOUT_PATH);
 }
 
 export function createOAuthHandlers({ authTransactions, applicationSessions, provider, resolveAccount, now = () => new Date() }) {
@@ -185,7 +187,11 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
     if (!sessionIdentifier) return authRequired();
 
     try {
-      const outcome = await applicationSessions.logout({ sessionIdentifier, csrfToken: event.headers[CSRF_HEADER] });
+      const outcome = await applicationSessions.logout({
+        sessionIdentifier,
+        csrfToken: event.headers[CSRF_HEADER],
+        allSessions: event.rawPath === GLOBAL_LOGOUT_PATH,
+      });
       if (outcome === "forbidden") return requestForbidden();
       if (outcome !== "revoked") return authRequired();
       return response(204, { cookies: [hostCookie(SESSION_COOKIE, "", 0), hostCookie(CSRF_COOKIE, "", 0)] });

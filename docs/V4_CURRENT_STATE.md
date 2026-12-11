@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-01. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-11. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -14,18 +14,19 @@ Detailed package rules remain in
 | WP-007 authority | Temporary deployment/DNS/publication/security authority is closed. No standing AWS mutation permission is carried into WP-008. |
 | WP-007 private closeout | `%LOCALAPPDATA%\ShelfState\wp007\final-security-closeout-20261121T224843Z\wp007-final-security-closeout.private.json`; the full recorded digest remains in the accepted private handoff. |
 | WP-008 | **Closed and accepted.** The development stack reached `CREATE_COMPLETE` with two retained DynamoDB tables and four IAM family policies. Real DynamoDB tests passed across all four item families, including conditional writes, expiry, concurrent single-use consumption, and cleanup. See the [persistence record](V4_WP008_PERSISTENCE.md#accepted-development-verification). |
-| WP-008 security closeout | The 39 policy simulations passed at acceptance. WP-010 proved the AuthTransaction operations live through the deployed runtime role. WP-011 still requires live verification of the identity-account transaction and its permissions. |
+| WP-008 security closeout | The 39 policy simulations passed at acceptance. WP-010 proved the AuthTransaction operations live through the deployed runtime role. WP-011 successfully committed the identity-account transaction through its deployed role. |
 | WP-009 | **Closed and accepted.** Cognito Plus, Managed Login, native invitation, first-login password change, authorization redirect, provider logout, and verified synthetic-user deletion passed real-AWS acceptance. The accepted private invited-user record under `%LOCALAPPDATA%\ShelfState\wp009` has SHA-256 `433247b9789b3c962a4ff757f9d15060b07eda801f917837183c4cacdb420af7`. |
 | WP-010 | **Closed and accepted.** Boundary v3 supported the deployed DynamoDB transaction exercise and a successful Cognito browser callback with PKCE and OIDC validation. Exact synthetic user and transaction cleanup was verified. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
+| WP-011 | **Accepted for continued development with deferred concurrency evidence.** See the [acceptance decision](#wp-011-acceptance-decision). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v13, and East v6 are the accepted steady-state defaults. |
 
-## Active package
+## Next package
 
 | Field | Current state |
 |---|---|
-| Active package | WP-011 — IdentityMap and just-in-time Account provisioning |
-| Repository state | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. The local `account-provisioning` phase now prepares the existing AuthFunction and AuthRole update. WP-012 owns sessions. |
-| AWS state | WP-010 remains deployed with boundary v3. The versioned WP-011 ZIP is published and the WP-011 change set is AVAILABLE and unexecuted. Both caller windows are CLOSED. |
+| Next package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Implementation awaits separate authorization. |
+| Repository baseline | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. |
+| Development AWS | WP-011 reached `UPDATE_COMPLETE` after one change-set execution with auth runtime boundary v4. The deployed Lambda smoke check and development HTTPS health check passed. |
 
 ## Current handoff
 
@@ -33,7 +34,26 @@ Detailed package rules remain in
   `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`
   with SHA-256 `ac7460658654066df5a59e1a6d9e3a1c1c52d915b342d43dcc40044e0bc41b5b`.
 
-### WP-011 deployment and integration handoff
+### WP-011 acceptance decision
+
+On 2026-12-11, the owner accepted WP-011 for continued development. The DynamoDB
+transaction guarantees, automated concurrency tests, and successful live
+provisioning support proceeding with dependent work.
+
+- **Scenario A remains PARTIAL.** Two independently bound callbacks converged on one immutable
+  account, one identity mapping, and one invitation consumption. Browser requests overlapped.
+  Backend overlap and DynamoDB write contention were not demonstrated.
+- **Scenario B is PASS.** The expired invitation was rejected, its state remained unchanged,
+  and no account or identity mapping was created. Cleanup was verified for both scenarios.
+- **The evidence deferral is limited to timing.** [WP-013](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof)
+  must establish real-DynamoDB concurrency correctness before full identity milestone acceptance.
+- The sanitized private evidence is in
+  `%LOCALAPPDATA%\ShelfState\wp011\live-assisted-20261211T131841Z-39ab44ad`
+  (`scenario-A.json`, `scenario-B.json`, and `operation.ndjson`).
+
+### WP-011 deployment preparation record
+
+The following notes preserve the preparation and fixture procedures for the completed deployment and live exercise.
 
 - The existing `IDENTITY#<subject hash>` key stays stable within the single pinned Cognito issuer.
   Version 2 mappings store the exact issuer. Legacy issuer-less mappings remain readable for WP-008
@@ -57,7 +77,6 @@ Detailed package rules remain in
   table administration, and Cognito administration. AuthTransaction access and log-stream writes
   remain scoped to their existing table/family and log group.
   The AWS IAM simulation matched 47 effective role decisions and 31 KMS boundary decisions.
-  The runtime proof still requires a real transaction through the deployed role.
   [AWS transaction IAM](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 - Both WP-008 tables use the AWS-managed DynamoDB key `bb9ab842-cdc6-41d7-97e0-cd108b8d14fd`.
   The boundary candidate admits only `kms:Decrypt` via `dynamodb.us-west-2.amazonaws.com`,

@@ -3,11 +3,13 @@ import {
   AUTH_BINDING_COOKIE,
   AUTH_TRANSACTION_SECONDS,
   CALLBACK_PATH,
+  CURRENT_SESSION_PATH,
   isLoginReturnPath,
   LOGIN_PATH,
   LOGIN_RETURN_PATHS,
+  SESSION_COOKIE,
 } from "../../contracts/oauth.mjs";
-import { createAuthTransaction, generateOpaqueIdentifier } from "../../contracts/identity-session.mjs";
+import { createAuthTransaction, generateOpaqueIdentifier, SESSION_ABSOLUTE_MILLISECONDS } from "../../contracts/identity-session.mjs";
 
 const OPAQUE_VALUE = /^[A-Za-z0-9_-]{43}$/;
 const RESPONSE_HEADERS = Object.freeze({
@@ -15,23 +17,23 @@ const RESPONSE_HEADERS = Object.freeze({
   "Referrer-Policy": "no-referrer",
 });
 
-function bindingCookie(value, maxAge) {
+function hostCookie(name, value, maxAge) {
   // The __Host- prefix enforces host-only storage and prevents domain-cookie
   // shadowing. Browsers require Path=/ for this prefix.
-  return AUTH_BINDING_COOKIE + "=" + value + "; Path=/; Max-Age=" + maxAge
+  return name + "=" + value + "; Path=/; Max-Age=" + maxAge
     + "; Secure; HttpOnly; SameSite=Lax";
 }
 
-const CLEAR_BINDING = bindingCookie("", 0);
+const CLEAR_BINDING = hostCookie(AUTH_BINDING_COOKIE, "", 0);
 
-function readBinding(cookies) {
+function readOpaqueCookie(cookies, name) {
   if (!Array.isArray(cookies)) return undefined;
   const values = [];
   for (const header of cookies) {
     if (typeof header !== "string" || header.length > 8192) return undefined;
     for (const cookie of header.split(/[;,]/)) {
       const separator = cookie.indexOf("=");
-      if (separator >= 0 && cookie.slice(0, separator).trim() === AUTH_BINDING_COOKIE) {
+      if (separator >= 0 && cookie.slice(0, separator).trim() === name) {
         values.push(cookie.slice(separator + 1).trim());
       }
     }
@@ -46,28 +48,32 @@ function readQuery(raw) {
   return new URLSearchParams(raw);
 }
 
-function response(statusCode, { location, cookie, error } = {}) {
+function response(statusCode, { location, cookies, json } = {}) {
   return {
     statusCode,
     headers: {
       ...RESPONSE_HEADERS,
       ...(location && { Location: location }),
-      ...(error && { "Content-Type": "application/json" }),
+      ...(json && { "Content-Type": "application/json" }),
     },
-    ...(cookie && { cookies: [cookie] }),
-    body: error ? JSON.stringify(error) : "",
+    ...(cookies && { cookies }),
+    body: json ? JSON.stringify(json) : "",
     isBase64Encoded: false,
   };
 }
 
 function oauthFailure(statusCode = 400) {
   return response(statusCode, {
-    cookie: CLEAR_BINDING,
-    error: { code: "AUTH_FLOW_FAILED", message: "Unable to complete sign-in." },
+    cookies: [CLEAR_BINDING],
+    json: { code: "AUTH_FLOW_FAILED", message: "Unable to complete sign-in." },
   });
 }
 
-export function createOAuthHandlers({ authTransactions, provider, resolveAccount, now = () => new Date() }) {
+function sessionUnavailable() {
+  return response(503, { json: { code: "SESSION_UNAVAILABLE", message: "Session unavailable." } });
+}
+
+export function createOAuthHandlers({ authTransactions, applicationSessions, provider, resolveAccount, now = () => new Date() }) {
   if (typeof resolveAccount !== "function") throw new TypeError("Account resolution is required.");
   async function begin(rawQueryString) {
     let returnPath;
@@ -100,7 +106,7 @@ export function createOAuthHandlers({ authTransactions, provider, resolveAccount
       });
       const location = provider.authorizationUrl({ state, codeChallenge, nonce });
       await authTransactions.createAuthTransaction(transaction);
-      return response(303, { location, cookie: bindingCookie(browserBinding, AUTH_TRANSACTION_SECONDS) });
+      return response(303, { location, cookies: [hostCookie(AUTH_BINDING_COOKIE, browserBinding, AUTH_TRANSACTION_SECONDS)] });
     } catch {
       return oauthFailure(503);
     }
@@ -110,7 +116,7 @@ export function createOAuthHandlers({ authTransactions, provider, resolveAccount
   async function complete({ rawQueryString, cookies }) {
     const query = readQuery(rawQueryString);
     const states = query.getAll("state");
-    const browserBinding = readBinding(cookies);
+    const browserBinding = readOpaqueCookie(cookies, AUTH_BINDING_COOKIE);
     if (states.length !== 1 || !OPAQUE_VALUE.test(states[0]) || !browserBinding) {
       throw new Error("OAuth callback did not bind to a login attempt.");
     }
@@ -135,27 +141,62 @@ export function createOAuthHandlers({ authTransactions, provider, resolveAccount
       throw new Error("OAuth transaction expired during validation.");
     }
     const account = await resolveAccount(externalIdentity);
+    if (now().getTime() >= Date.parse(transaction.expiresAt)) {
+      throw new Error("OAuth transaction expired during account resolution.");
+    }
     return Object.freeze({ externalIdentity, account, returnPath: transaction.returnPath });
+  }
+
+  async function currentSession(event) {
+    const sessionIdentifier = readOpaqueCookie(event.cookies, SESSION_COOKIE);
+    const fetchSite = event.headers?.["sec-fetch-site"];
+    // A navigation from another origin must not extend the session's idle window.
+    if (sessionIdentifier && fetchSite !== "cross-site" && fetchSite !== "same-site") {
+      try {
+        const principal = await applicationSessions.current(sessionIdentifier);
+        if (principal) return response(200, { json: principal });
+      } catch {
+        return sessionUnavailable();
+      }
+    }
+    return response(401, { json: { code: "AUTH_REQUIRED", message: "Authentication required." } });
   }
 
   async function handler(event) {
     if (event?.version === "2.0" && event.requestContext?.http?.method === "GET") {
       if (event.rawPath === LOGIN_PATH) return begin(event.rawQueryString);
       if (event.rawPath === CALLBACK_PATH) {
+        let result;
         try {
-          const result = await complete(event);
-          return response(303, { location: result.returnPath, cookie: CLEAR_BINDING });
+          result = await complete(event);
         } catch {
           return oauthFailure();
         }
+        try {
+          const sessionIdentifier = await applicationSessions.issue({
+            account: result.account,
+            cognitoSubject: result.externalIdentity.subject,
+            serverTokenBundle: provider.serverTokenBundle(result.externalIdentity),
+          });
+          return response(303, {
+            location: result.returnPath,
+            cookies: [CLEAR_BINDING, hostCookie(SESSION_COOKIE, sessionIdentifier, SESSION_ABSOLUTE_MILLISECONDS / 1000)],
+          });
+        } catch {
+          return oauthFailure(503);
+        }
       }
+      if (event.rawPath === CURRENT_SESSION_PATH) return currentSession(event);
     }
-    return response(404, { error: { code: "NOT_FOUND", message: "Not found." } });
+    return response(404, { json: { code: "NOT_FOUND", message: "Not found." } });
   }
 
   return Object.freeze({ handler, complete });
 }
 
-export function oauthUnavailable() {
+export function oauthUnavailable(event) {
+  if (event?.version === "2.0" && event.rawPath === CURRENT_SESSION_PATH && event.requestContext?.http?.method === "GET") {
+    return sessionUnavailable();
+  }
   return oauthFailure(503);
 }

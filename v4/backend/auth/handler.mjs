@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, U
 import { createIdentityAccountRepository } from "../persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../persistence/session-auth-repository.mjs";
 import { createAccountProvisioner } from "./account-provisioning.mjs";
+import { createApplicationSessions } from "./application-session.mjs";
 import { createCognitoOAuth } from "./cognito-oauth.mjs";
 import { createOAuthHandlers, oauthUnavailable } from "./oauth-handlers.mjs";
 
@@ -27,15 +28,17 @@ export async function handler(event) {
       const client = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "us-west-2" }));
       const execute = (operation, input) => client.send(new commands[operation](input));
       const authTransactions = createSessionAuthRepository({ execute, tableName: sessionAuthTable });
-      const resolveAccount = createAccountProvisioner({
-        repository: createIdentityAccountRepository({ execute, tableName: identityAccountTable }),
-        issuer: provider.issuer,
+      const accounts = createIdentityAccountRepository({ execute, tableName: identityAccountTable });
+      runtime = createOAuthHandlers({
+        authTransactions,
+        applicationSessions: createApplicationSessions({ sessions: authTransactions, accounts }),
+        provider,
+        resolveAccount: createAccountProvisioner({ repository: accounts, issuer: provider.issuer }),
       });
-      runtime = createOAuthHandlers({ authTransactions, provider, resolveAccount });
     }
     return await runtime.handler(event);
   } catch {
     // Do not log errors from SDKs or request data. They can contain secrets.
-    return oauthUnavailable();
+    return oauthUnavailable(event);
   }
 }

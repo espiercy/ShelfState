@@ -20,15 +20,20 @@ Detailed package rules remain in
 | WP-011 | **Accepted for continued development with deferred concurrency evidence.** See the [acceptance decision](#wp-011-acceptance-decision). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v13, and East v6 are the accepted steady-state defaults. |
 
-## Next package
+## Active package
 
 | Field | Current state |
 |---|---|
-| Next package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Implementation awaits separate authorization. |
+| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). The first repository slice issues application sessions and serves `GET /api/v1/auth/session`. |
 | Repository baseline | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. |
 | Development AWS | WP-011 reached `UPDATE_COMPLETE` after one change-set execution with auth runtime boundary v4. The deployed Lambda smoke check and development HTTPS health check passed. |
 
 ## Current handoff
+
+- WP-012 session identifiers are carried in an opaque `__Host-` cookie. The host prefix requires
+  `Path=/` and prevents a related domain from setting the cookie. Session expiry and account-version
+  checks are enforced server-side. A separately authorized deployment would need the API route and
+  invoke permission plus scoped runtime access to the existing `SESSION#` family.
 
 - The private WP-010 browser acceptance record is under
   `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`

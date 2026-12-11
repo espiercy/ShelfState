@@ -6,6 +6,7 @@ import {
   isSessionValid,
   parseAuthTransaction,
   parseSession,
+  SESSION_IDLE_MILLISECONDS,
   sessionKey,
 } from "../../contracts/identity-session.mjs";
 import { PersistenceConflictError } from "./identity-account-repository.mjs";
@@ -150,13 +151,47 @@ export function createSessionAuthRepository({ execute, tableName }) {
 
     async getValidSession({ now, sessionIdentifier }) {
       assertNow(now);
-      const item = await getStrong(
-        execute,
-        tableName,
-        sessionKey(sessionIdentifier),
-        parseSession,
-      );
-      return item && isSessionValid(item, now) ? item : undefined;
+      const pk = sessionKey(sessionIdentifier);
+      const item = await getStrong(execute, tableName, pk, parseSession);
+      return item?.pk === pk && isSessionValid(item, now) ? item : undefined;
+    },
+
+    async recordSessionActivity({ session, now }) {
+      if (!isSessionValid(session, now)) return false;
+      const activity = now.toISOString();
+      const nextIdle = new Date(Math.min(now.getTime() + SESSION_IDLE_MILLISECONDS, Date.parse(session.absoluteExpiresAt))).toISOString();
+      let current = session;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (nextIdle <= current.idleExpiresAt) return true;
+        try {
+          // Replace only the session version and idle state that were read. The
+          // existing session policy allows conditional PutItem for this family.
+          await execute("PutItem", {
+            TableName: tableName,
+            Item: { ...current, idleExpiresAt: nextIdle, lastActivityAt: activity },
+            ConditionExpression: "#user = :user AND #version = :version AND #created = :created"
+              + " AND #absolute = :absolute AND #idle = :oldIdle AND #idle > :now",
+            ExpressionAttributeNames: {
+              "#user": "userId", "#version": "sessionVersion", "#created": "createdAt",
+              "#absolute": "absoluteExpiresAt", "#idle": "idleExpiresAt",
+            },
+            ExpressionAttributeValues: {
+              ":user": current.userId, ":version": current.sessionVersion, ":created": current.createdAt,
+              ":absolute": current.absoluteExpiresAt, ":oldIdle": current.idleExpiresAt, ":now": activity,
+            },
+          });
+          return true;
+        } catch (error) {
+          if (error?.name !== "ConditionalCheckFailedException") throw error;
+          // A concurrent extension can win. A deletion, replacement, or expired
+          // session cannot be recreated by activity recording.
+          current = await getStrong(execute, tableName, session.pk, parseSession);
+          if (current?.pk !== session.pk || current.userId !== session.userId
+            || current.sessionVersion !== session.sessionVersion || current.createdAt !== session.createdAt
+            || current.absoluteExpiresAt !== session.absoluteExpiresAt || !isSessionValid(current, now)) return false;
+        }
+      }
+      return current.idleExpiresAt >= nextIdle;
     },
   });
 }

@@ -23,6 +23,8 @@ export const ACCOUNT_STATUSES = Object.freeze([
 export const ACCOUNT_ROLES = Object.freeze(["USER", "ADMIN"]);
 
 const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
+export const SESSION_IDLE_MILLISECONDS = 7 * DAY_MILLISECONDS;
+export const SESSION_ABSOLUTE_MILLISECONDS = 30 * DAY_MILLISECONDS;
 
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const HEX_SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -274,10 +276,10 @@ export function createSession({
   if (idleMillis <= createdMillis || absoluteMillis <= createdMillis || idleMillis > absoluteMillis) {
     fail("Session expiry timestamps must be after creation and idle expiry cannot exceed absolute expiry.");
   }
-  if (idleMillis - createdMillis > 7 * DAY_MILLISECONDS) {
+  if (idleMillis - createdMillis > SESSION_IDLE_MILLISECONDS) {
     fail("Session idle expiry cannot exceed seven days from creation.");
   }
-  if (absoluteMillis - createdMillis > 30 * DAY_MILLISECONDS) {
+  if (absoluteMillis - createdMillis > SESSION_ABSOLUTE_MILLISECONDS) {
     fail("Session absolute expiry cannot exceed thirty days from creation.");
   }
   const sessionIdHash = hashOpaqueIdentifier(sessionIdentifier);
@@ -315,16 +317,18 @@ export function parseSession(item) {
     "sessionIdHash",
     "sessionVersion",
     "userId",
-  ]);
+  ], ["lastActivityAt"]);
   assertContractHeader(item, ITEM_TYPES.SESSION, "SESSION#");
   const created = new Date(assertIsoTimestamp(item.createdAt, "createdAt")).getTime();
   const authenticated = new Date(assertIsoTimestamp(item.authenticatedAt, "authenticatedAt")).getTime();
   const idle = new Date(assertIsoTimestamp(item.idleExpiresAt, "idleExpiresAt")).getTime();
   const absolute = new Date(assertIsoTimestamp(item.absoluteExpiresAt, "absoluteExpiresAt")).getTime();
+  const { lastActivityAt = item.createdAt } = item;
+  const activity = Date.parse(assertIsoTimestamp(lastActivityAt, "lastActivityAt"));
   if (authenticated > created) fail("Session authenticatedAt cannot be after creation.");
-  if (idle <= created || absolute <= created || idle > absolute) fail("Session expiry ordering is invalid.");
-  if (idle - created > 7 * DAY_MILLISECONDS) fail("Session idle expiry exceeds seven days.");
-  if (absolute - created > 30 * DAY_MILLISECONDS) fail("Session absolute expiry exceeds thirty days.");
+  if (activity < created || idle <= activity || absolute <= created || idle > absolute) fail("Session expiry ordering is invalid.");
+  if (idle - activity > SESSION_IDLE_MILLISECONDS) fail("Session idle expiry exceeds seven days from activity.");
+  if (absolute - created > SESSION_ABSOLUTE_MILLISECONDS) fail("Session absolute expiry exceeds thirty days.");
   assertDigest(item.cognitoSubjectHash, "cognitoSubjectHash");
   assertDigest(item.csrfTokenHash, "csrfTokenHash");
   assertDigest(item.sessionIdHash, "sessionIdHash");
@@ -343,7 +347,8 @@ export function isSessionValid(session, now = new Date()) {
   const item = parseSession(session);
   const nowMillis = now instanceof Date ? now.getTime() : Number.NaN;
   if (!Number.isFinite(nowMillis)) fail("now must be a valid Date.");
-  return nowMillis < new Date(item.idleExpiresAt).getTime() && nowMillis < new Date(item.absoluteExpiresAt).getTime();
+  return Date.parse(item.createdAt) <= nowMillis && nowMillis < Date.parse(item.idleExpiresAt)
+    && nowMillis < Date.parse(item.absoluteExpiresAt);
 }
 
 export function createAuthTransaction({

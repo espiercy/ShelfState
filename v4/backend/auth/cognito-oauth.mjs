@@ -5,7 +5,7 @@ import { hashOpaqueIdentifier } from "../../contracts/identity-session.mjs";
 
 const MAX_TOKEN_RESPONSE_BYTES = 32 * 1024;
 const CLOCK_SKEW_SECONDS = 5;
-const validatedIdentities = new WeakSet();
+const validatedIdentities = new WeakMap();
 
 export function isValidatedExternalIdentity(identity) {
   return validatedIdentities.has(identity);
@@ -37,7 +37,7 @@ async function readTokenResponse(response) {
   if (typeof value?.id_token !== "string" || value.id_token.length === 0) {
     throw new Error("Cognito ID token missing.");
   }
-  return value.id_token;
+  return { id_token: value.id_token, access_token: value.access_token, refresh_token: value.refresh_token };
 }
 
 export function createCognitoOAuth({
@@ -64,6 +64,14 @@ export function createCognitoOAuth({
 
   return Object.freeze({
     issuer,
+    serverTokenBundle(identity) {
+      const tokens = validatedIdentities.get(identity);
+      if (!tokens || Object.values(tokens).some(token => typeof token !== "string" || !token.length)) {
+        throw new Error("Cognito session tokens unavailable.");
+      }
+      return JSON.stringify(tokens);
+    },
+
     authorizationUrl({ state, codeChallenge, nonce }) {
       const url = new URL("/oauth2/authorize", domain);
       url.search = new URLSearchParams({
@@ -93,10 +101,10 @@ export function createCognitoOAuth({
           code_verifier: transaction.pkceVerifier,
         }),
       });
-      const idToken = await readTokenResponse(response);
+      const tokens = await readTokenResponse(response);
       const checkedAt = now();
 
-      const { payload } = await jwtVerify(idToken, keys, {
+      const { payload } = await jwtVerify(tokens.id_token, keys, {
         algorithms: ["RS256"],
         issuer,
         audience: clientId,
@@ -124,7 +132,7 @@ export function createCognitoOAuth({
         email: payload.email,
         emailVerified: payload.email_verified === true,
       });
-      validatedIdentities.add(identity);
+      validatedIdentities.set(identity, tokens);
       return identity;
     },
   });

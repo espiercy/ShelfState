@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "ShelfState V4 development OAuth routes",
+    "title": "ShelfState V4 development authentication routes",
     "version": "1.0.0"
   },
   "servers": [
@@ -183,7 +183,7 @@
         ],
         "responses": {
           "303": {
-            "description": "Cognito identity validated",
+            "description": "Cognito identity validated and application session issued",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -198,7 +198,7 @@
                 }
               },
               "Set-Cookie": {
-                "description": "Secure, HttpOnly, host-only transient browser binding. Callback and terminal responses expire it.",
+                "description": "Two Set-Cookie fields expire the transient browser binding and set __Host-shelfstate-v4-session. The application cookie uses Path=/, Secure, HttpOnly and SameSite=Lax. Session expiry is enforced by the server.",
                 "schema": {
                   "type": "string"
                 }
@@ -255,7 +255,7 @@
             }
           },
           "503": {
-            "description": "OAuth runtime unavailable",
+            "description": "OAuth runtime or application session issuance unavailable",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -298,6 +298,86 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/auth/session": {
+      "get": {
+        "operationId": "getCurrentDevelopmentSession",
+        "summary": "Read the current application session principal",
+        "security": [{ "applicationSession": [] }],
+        "responses": {
+          "200": {
+            "description": "Active session and current account principal",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["userId", "role"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "userId": { "type": "string", "format": "uuid" },
+                    "role": { "enum": ["USER", "ADMIN"] }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Application session absent or unauthorized",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": { "const": "AUTH_REQUIRED" },
+                    "message": { "const": "Authentication required." }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application session unavailable",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": { "const": "SESSION_UNAVAILABLE" },
+                    "message": { "const": "Session unavailable." }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "applicationSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-shelfstate-v4-session"
+      }
+    },
+    "headers": {
+      "NoStore": {
+        "schema": { "type": "string", "const": "no-store" }
       }
     }
   }

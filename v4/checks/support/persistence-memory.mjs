@@ -29,12 +29,19 @@ export function createMemoryPort() {
       return {};
     }
     const key = compoundKey(input.TableName, input.Key?.pk ?? input.Item?.pk);
+    const item = items.get(key);
     if (operation === "PutItem") {
-      if (items.has(key)) throw conditionalFailure();
+      const values = input.ExpressionAttributeValues;
+      if (values?.[":oldIdle"]) {
+        if (!item || item.userId !== values[":user"] || item.sessionVersion !== values[":version"]
+          || item.createdAt !== values[":created"] || item.absoluteExpiresAt !== values[":absolute"]
+          || item.idleExpiresAt !== values[":oldIdle"] || item.idleExpiresAt <= values[":now"]) throw conditionalFailure();
+      } else if (item) {
+        throw conditionalFailure();
+      }
       items.set(key, structuredClone(input.Item));
       return {};
     }
-    const item = items.get(key);
     if (operation === "GetItem") {
       return item === undefined ? {} : { Item: structuredClone(item) };
     }

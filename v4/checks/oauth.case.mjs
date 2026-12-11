@@ -5,6 +5,7 @@ import test from "node:test";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createAccountProvisioner } from "../backend/auth/account-provisioning.mjs";
+import { createApplicationSessions } from "../backend/auth/application-session.mjs";
 import { handler as lambdaHandler } from "../backend/auth/handler.mjs";
 import { createCognitoOAuth } from "../backend/auth/cognito-oauth.mjs";
 import { createOAuthHandlers } from "../backend/auth/oauth-handlers.mjs";
@@ -12,10 +13,10 @@ import { createIdentityAccountRepository, PersistenceConflictError } from "../ba
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
 import { DEV_COGNITO_LOGIN } from "../contracts/cognito-login.mjs";
 import {
-  createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashOpaqueIdentifier,
-  invitationKey, normalizeInvitationEmail, parseAuthTransaction, parseInvitation,
+  createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashIdentitySubject, hashOpaqueIdentifier,
+  invitationKey, normalizeInvitationEmail, parseAuthTransaction, parseInvitation, sessionKey,
 } from "../contracts/identity-session.mjs";
-import { AUTH_BINDING_COOKIE, CALLBACK_PATH, LOGIN_PATH } from "../contracts/oauth.mjs";
+import { AUTH_BINDING_COOKIE, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGIN_PATH, SESSION_COOKIE } from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
 const CONFIG = {
@@ -35,6 +36,7 @@ const USER_ID = "11111111-1111-4111-8111-111111111111";
 const INVITATION_ID = "22222222-2222-4222-8222-222222222222";
 const ACCOUNT = Object.freeze({ userId: USER_ID, role: "USER", status: "ACTIVE", sessionVersion: 0 });
 const IDENTITY_TABLE = "shelfstate-v4-dev-identity-account";
+const DAY = 24 * 60 * 60 * 1000;
 const timestamp = offset => new Date(CLOCK + offset).toISOString();
 
 const keyA = await generateKeyPair("RS256", { extractable: true });
@@ -80,6 +82,7 @@ function createFixture({ resolveAccount = async () => ACCOUNT } = {}) {
     jwks: [publicA],
     claims: {},
     calls: [],
+    account: ACCOUNT,
   };
 
   async function request(url, options) {
@@ -125,17 +128,35 @@ function createFixture({ resolveAccount = async () => ACCOUNT } = {}) {
     return Response.json({ id_token: token, access_token: "synthetic-access", refresh_token: "synthetic-refresh" });
   }
 
+  const now = () => new Date(state.now);
+  const authTransactions = createSessionAuthRepository({
+    async execute(operation, input) {
+      const key = input.Key?.pk ?? input.Item?.pk;
+      if (key?.startsWith("SESSION#")) {
+        if (state.sessionFailure === operation) throw new Error("sensitive session storage error " + state.lastToken);
+        await state.beforeSessionOperation?.(operation, input);
+      }
+      if (operation === "UpdateItem") state.now += state.claimDelay ?? 0;
+      return memory.execute(operation, input);
+    },
+    tableName: "auth-table",
+  });
   const handler = createOAuthHandlers({
-    authTransactions: createSessionAuthRepository({
-      async execute(operation, input) {
-        if (operation === "UpdateItem") state.now += state.claimDelay ?? 0;
-        return memory.execute(operation, input);
+    authTransactions,
+    applicationSessions: createApplicationSessions({
+      sessions: authTransactions,
+      accounts: {
+        async getAccount(userId) {
+          assert.equal(userId, USER_ID);
+          state.now += state.accountReadDelay ?? 0;
+          return state.account;
+        },
       },
-      tableName: "auth-table",
+      now,
     }),
-    provider: createCognitoOAuth({ ...CONFIG, request, now: () => new Date(state.now) }),
+    provider: createCognitoOAuth({ ...CONFIG, request, now }),
     resolveAccount,
-    now: () => new Date(state.now),
+    now,
   });
 
   async function start(query = "") {
@@ -206,7 +227,7 @@ test("return paths are exact allowlist matches and no rejected initiation writes
   assert.equal(f.memory.calls.length, 0);
 });
 
-test("a validated callback hands off identity and account internally and exposes only the fixed return redirect", async () => {
+test("a validated callback hands off identity internally and returns only the fixed redirect and session cookie", async () => {
   const f = createFixture();
   const first = await f.start();
   assert.deepEqual(await f.complete(first.callback()), {
@@ -222,10 +243,12 @@ test("a validated callback hands off identity and account internally and exposes
   assert.deepEqual(result.headers, { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", Location: "/" });
   assert.equal(result.body, "");
   assert.match(result.cookies[0], /Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
+  assert.match(result.cookies[1], /^__Host-shelfstate-v4-session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax$/);
   for (const value of [CODE, f.state.lastToken, SUBJECT, EMAIL, USER_ID, "synthetic-access", "synthetic-refresh"]) {
     assert.ok(!JSON.stringify(result).includes(value));
   }
   for (const item of f.memory.items.values()) {
+    if (item.itemType !== "AuthTransaction") continue;
     assert.equal(item.status, "USED");
     assert.equal(Object.hasOwn(parseAuthTransaction(item), "pkceVerifier"), false);
   }
@@ -233,6 +256,164 @@ test("a validated callback hands off identity and account internally and exposes
   assert.ok(writes.every(({ input }) => input.ReturnValues === "ALL_OLD"
     && input.ConditionExpression.includes("#binding = :binding")
     && input.UpdateExpression.includes("REMOVE #pkceVerifier")));
+});
+
+async function signInSession(fixture, previousCookie) {
+  const flow = await fixture.start();
+  const reply = await fixture.handler(flow.callback(CODE, [flow.cookie, ...(previousCookie ? [previousCookie] : [])]));
+  assert.equal(reply.statusCode, 303);
+  assert.equal(reply.cookies.length, 2);
+  const cookie = reply.cookies[1].split(";")[0];
+  const identifier = cookie.slice(SESSION_COOKIE.length + 1);
+  const pk = sessionKey(identifier);
+  const item = fixture.memory.items.get("auth-table\u0000" + pk);
+  assert.ok(item);
+  return { cookie, identifier, pk, item };
+}
+
+test("WP-012 creates a fresh hashed session and exposes only the current account principal", async () => {
+  const f = createFixture();
+  const first = await signInSession(f);
+  const second = await signInSession(f, first.cookie);
+  assert.notEqual(first.identifier, second.identifier);
+  const { cookie, identifier, item } = second;
+  assert.equal(item.sessionIdHash, hashOpaqueIdentifier(identifier));
+  assert.equal(item.cognitoSubjectHash, hashIdentitySubject(SUBJECT));
+  assert.equal(item.sessionVersion, ACCOUNT.sessionVersion);
+  assert.equal(item.idleExpiresAt, timestamp(7 * DAY));
+  assert.equal(item.absoluteExpiresAt, timestamp(30 * DAY));
+  assert.equal(item.cleanupAfterEpochSeconds, (CLOCK + 30 * DAY) / 1000);
+  assert.ok(!JSON.stringify(item).includes(identifier));
+  assert.deepEqual(JSON.parse(item.serverTokenBundle), {
+    id_token: f.state.lastToken, access_token: "synthetic-access", refresh_token: "synthetic-refresh",
+  });
+
+  f.state.account = { ...ACCOUNT, role: "ADMIN" };
+  const reply = await f.handler({
+    ...event(CURRENT_SESSION_PATH, "role=USER&userId=untrusted", [cookie]),
+    headers: { "sec-fetch-site": "same-origin" },
+  });
+  assert.equal(reply.statusCode, 200);
+  assert.equal(reply.headers["Cache-Control"], "no-store");
+  assert.equal(reply.headers["Content-Type"], "application/json");
+  assert.equal(reply.cookies, undefined);
+  assert.deepEqual(JSON.parse(reply.body), { userId: USER_ID, role: "ADMIN" });
+});
+
+test("WP-012 does not issue a session after account resolution crosses the OAuth deadline", async () => {
+  const f = createFixture({ resolveAccount: async () => {
+    f.state.now += 10 * 60 * 1000;
+    return ACCOUNT;
+  } });
+  const flow = await f.start();
+  assertFailure(await f.handler(flow.callback()));
+  assertFailure(await f.handler(flow.callback()));
+  assert.deepEqual(f.state.calls, ["token", "jwks"]);
+  assert.ok(![...f.memory.items.values()].some(item => item.itemType === "Session"));
+});
+
+test("WP-012 refuses unknown, malformed, ambiguous, expired and revoked sessions", async () => {
+  const f = createFixture();
+  const { cookie, pk } = await signInSession(f);
+  const current = event(CURRENT_SESSION_PATH, "", [cookie]);
+  const expectUnauthorized = async request => {
+    const reply = await f.handler(request);
+    assert.equal(reply.statusCode, 401);
+    assert.equal(reply.headers["Cache-Control"], "no-store");
+    assert.deepEqual(JSON.parse(reply.body), { code: "AUTH_REQUIRED", message: "Authentication required." });
+    assert.equal(reply.cookies, undefined);
+  };
+  for (const cookies of [[], [SESSION_COOKIE + "=invalid"], [SESSION_COOKIE + "=" + generateOpaqueIdentifier()],
+    [cookie, cookie], [cookie + "; " + cookie]]) {
+    await expectUnauthorized({ ...current, cookies });
+  }
+  assert.equal((await f.handler({ ...current, requestContext: { http: { method: "POST" } } })).statusCode, 404);
+  for (const site of ["same-site", "cross-site"]) {
+    await expectUnauthorized({ ...current, headers: { "sec-fetch-site": site } });
+  }
+  for (const account of [undefined, { ...ACCOUNT, status: "DISABLED" }, { ...ACCOUNT, status: "PENDING_DELETION" },
+    { ...ACCOUNT, sessionVersion: ACCOUNT.sessionVersion + 1 }]) {
+    f.state.account = account;
+    await expectUnauthorized(current);
+  }
+  f.state.account = ACCOUNT;
+  f.state.now = CLOCK + 7 * DAY - 1;
+  f.state.accountReadDelay = 1;
+  await expectUnauthorized(current);
+  f.state.accountReadDelay = 0;
+  await expectUnauthorized(current);
+  assert.ok(f.memory.items.has("auth-table\u0000" + pk));
+
+  f.state.now = CLOCK + DAY;
+  f.state.beforeSessionOperation = async (operation, input) => {
+    if (operation === "PutItem") await f.memory.execute("DeleteItem", {
+      TableName: input.TableName, Key: { pk: input.Item.pk },
+    });
+  };
+  await expectUnauthorized(current);
+  assert.ok(!f.memory.items.has("auth-table\u0000" + pk));
+});
+
+test("WP-012 activity renews idle expiry up to the fixed absolute boundary", async () => {
+  const f = createFixture();
+  const { cookie, pk } = await signInSession(f);
+  const current = event(CURRENT_SESSION_PATH, "", [cookie]);
+  for (const day of [6, 12, 18, 24, 29]) {
+    f.state.now = CLOCK + day * DAY;
+    assert.equal((await f.handler(current)).statusCode, 200);
+    const item = f.memory.items.get("auth-table\u0000" + pk);
+    assert.equal(item.idleExpiresAt, timestamp(Math.min(day + 7, 30) * DAY));
+    assert.equal(item.absoluteExpiresAt, timestamp(30 * DAY));
+  }
+  f.state.now = CLOCK + 30 * DAY;
+  assert.equal((await f.handler(current)).statusCode, 401);
+  assert.equal(f.memory.items.get("auth-table\u0000" + pk).cleanupAfterEpochSeconds, (CLOCK + 30 * DAY) / 1000);
+});
+
+test("WP-012 concurrent activity keeps the newer idle expiry", async () => {
+  const f = createFixture();
+  const { cookie, pk } = await signInSession(f);
+  const current = event(CURRENT_SESSION_PATH, "", [cookie]);
+  const firstUpdate = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  f.state.beforeSessionOperation = async operation => {
+    if (operation !== "PutItem") return;
+    f.state.beforeSessionOperation = undefined;
+    firstUpdate.resolve();
+    await resume.promise;
+  };
+  f.state.now = CLOCK + DAY;
+  const first = f.handler(current);
+  await firstUpdate.promise;
+  f.state.now = CLOCK + DAY + 1000;
+  const second = await f.handler(current);
+  resume.resolve();
+  assert.equal((await first).statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  const item = f.memory.items.get("auth-table\u0000" + pk);
+  assert.equal(item.lastActivityAt, timestamp(DAY + 1000));
+  assert.equal(item.idleExpiresAt, timestamp(8 * DAY + 1000));
+});
+
+test("WP-012 fails closed and keeps session storage errors out of responses and logs", async t => {
+  const f = createFixture();
+  const log = t.mock.method(console, "log", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  const flow = await f.start();
+  f.state.sessionFailure = "PutItem";
+  assertFailure(await f.handler(flow.callback()), 503);
+  assertFailure(await f.handler(flow.callback()));
+  assert.ok(![...f.memory.items.values()].some(item => item.itemType === "Session"));
+
+  f.state.sessionFailure = undefined;
+  const { cookie } = await signInSession(f);
+  f.state.sessionFailure = "GetItem";
+  const reply = await f.handler(event(CURRENT_SESSION_PATH, "", [cookie]));
+  assert.equal(reply.statusCode, 503);
+  assert.equal(reply.cookies, undefined);
+  assert.deepEqual(JSON.parse(reply.body), { code: "SESSION_UNAVAILABLE", message: "Session unavailable." });
+  assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
 test("missing, unknown, malformed, and duplicate state and missing, mismatched, or duplicate cookies cannot claim a transaction", async () => {
@@ -397,7 +578,7 @@ test("terminal response handling doesn't log or serialize provider and persisten
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
-test("the AWS Lambda uses the two approved GET routes and provisions only after verified OAuth", async (t) => {
+test("the Lambda routes verified OAuth through provisioning, session creation and current-session authorization", async (t) => {
   const f = createFixture();
   const fixedNow = Math.floor(Date.now() / 1000);
   f.state.claims = { iat: fixedNow, exp: fixedNow + 300 };
@@ -444,9 +625,9 @@ test("the AWS Lambda uses the two approved GET routes and provisions only after 
     const finished = await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]]));
     assert.equal(finished.statusCode, 303);
     assert.equal(finished.body, "");
-    assert.deepEqual(finished.cookies, [AUTH_BINDING_COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"]);
+    assert.equal(finished.cookies[0], AUTH_BINDING_COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
     assert.deepEqual(f.memory.calls.map(({ operation }) => operation), [
-      "PutItem", "GetItem", "UpdateItem", "GetItem", "GetItem", "TransactWriteItems", "GetItem", "GetItem",
+      "PutItem", "GetItem", "UpdateItem", "GetItem", "GetItem", "TransactWriteItems", "GetItem", "GetItem", "PutItem",
     ]);
     assert.ok(f.memory.calls.slice(0, 3).every(({ input }) => input.TableName === env.SHELFSTATE_SESSION_AUTH_TABLE
       && (input.Key?.pk ?? input.Item.pk).startsWith("AUTH_TRANSACTION#")));
@@ -456,7 +637,11 @@ test("the AWS Lambda uses the two approved GET routes and provisions only after 
     assert.equal(provision[1].Put.Item.userId, provision[0].Put.Item.userId);
     assert.equal(provision[2].Update.Key.pk, invitation.pk);
     assert.ok(!JSON.stringify(finished).includes(provision[0].Put.Item.userId));
-    assert.ok(![...f.memory.items.values()].some(item => item.itemType === "Session"));
+    const cookie = finished.cookies[1].split(";")[0];
+    const current = await lambdaHandler(event(CURRENT_SESSION_PATH, "", [cookie]));
+    assert.equal(current.statusCode, 200);
+    assert.deepEqual(JSON.parse(current.body), { userId: provision[0].Put.Item.userId, role: "USER" });
+    assert.ok(f.memory.calls.filter(({ operation }) => operation === "GetItem").every(({ input }) => input.ConsistentRead));
     assertFailure(await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]])));
     assert.equal(f.memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
   } finally {
@@ -663,10 +848,16 @@ test("WP-011 recovers the committed account after a transaction conflict and a l
   assert.equal(f.count("IdentityMap"), 1);
 });
 
-test("the OpenAPI fragment describes only the two provider-facing routes and exposes no identity schema", async () => {
+test("the OpenAPI fragment describes the three GET routes and only the public session principal", async () => {
   const raw = await readFile(new URL("../contracts/oauth.openapi.json", import.meta.url), "utf8");
   const spec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH]);
+  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH]);
+  assert.ok(Object.values(spec.paths).every(path => Object.keys(path).join() === "get"));
+  const current = spec.paths[CURRENT_SESSION_PATH].get;
+  assert.deepEqual(current.security, [{ applicationSession: [] }]);
+  assert.equal(spec.components.securitySchemes.applicationSession.name, SESSION_COOKIE);
+  assert.deepEqual(Object.keys(current.responses), ["200", "401", "503"]);
+  assert.deepEqual(Object.keys(current.responses["200"].content["application/json"].schema.properties), ["userId", "role"]);
   assert.equal(spec.paths[LOGIN_PATH].get.parameters[0].schema.enum[0], "/");
   assert.ok(!/id_token|access_token|refresh_token|externalIdentity|pkceVerifier/.test(raw));
 });

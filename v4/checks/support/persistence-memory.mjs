@@ -46,6 +46,11 @@ export function createMemoryPort() {
       return item === undefined ? {} : { Item: structuredClone(item) };
     }
     if (operation === "DeleteItem") {
+      const values = input.ExpressionAttributeValues;
+      if (input.ConditionExpression && (!item || item.userId !== values[":user"]
+        || item.sessionVersion !== values[":version"] || item.createdAt !== values[":created"]
+        || item.csrfTokenHash !== values[":csrf"] || item.idleExpiresAt <= values[":now"]
+        || item.absoluteExpiresAt <= values[":now"])) throw conditionalFailure();
       items.delete(key);
       return {};
     }

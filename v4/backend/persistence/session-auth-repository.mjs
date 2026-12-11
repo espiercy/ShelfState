@@ -131,11 +131,28 @@ export function createSessionAuthRepository({ execute, tableName }) {
       return createOnce(execute, tableName, parseSession(item));
     },
 
-    async deleteSession(sessionIdentifier) {
-      await execute("DeleteItem", {
-        Key: { pk: sessionKey(sessionIdentifier) },
-        TableName: tableName,
-      });
+    async deleteSession({ session, now }) {
+      if (!isSessionValid(session, now)) return false;
+      try {
+        await execute("DeleteItem", {
+          TableName: tableName,
+          Key: { pk: session.pk },
+          ConditionExpression: "#user = :user AND #version = :version AND #created = :created"
+            + " AND #csrf = :csrf AND #idle > :now AND #absolute > :now",
+          ExpressionAttributeNames: {
+            "#user": "userId", "#version": "sessionVersion", "#created": "createdAt",
+            "#csrf": "csrfTokenHash", "#idle": "idleExpiresAt", "#absolute": "absoluteExpiresAt",
+          },
+          ExpressionAttributeValues: {
+            ":user": session.userId, ":version": session.sessionVersion, ":created": session.createdAt,
+            ":csrf": session.csrfTokenHash, ":now": now.toISOString(),
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error?.name === "ConditionalCheckFailedException") return false;
+        throw error;
+      }
     },
 
     async getValidAuthTransaction({ now, state }) {

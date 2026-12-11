@@ -16,7 +16,10 @@ import {
   createAccount, createIdentityMap, createInvitation, generateOpaqueIdentifier, hashIdentitySubject, hashOpaqueIdentifier,
   invitationKey, normalizeInvitationEmail, parseAuthTransaction, parseInvitation, sessionKey,
 } from "../contracts/identity-session.mjs";
-import { AUTH_BINDING_COOKIE, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGIN_PATH, SESSION_COOKIE } from "../contracts/oauth.mjs";
+import {
+  APPLICATION_ORIGIN, AUTH_BINDING_COOKIE, CALLBACK_PATH, CSRF_COOKIE, CSRF_HEADER,
+  CURRENT_SESSION_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE,
+} from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
 const CONFIG = {
@@ -227,7 +230,7 @@ test("return paths are exact allowlist matches and no rejected initiation writes
   assert.equal(f.memory.calls.length, 0);
 });
 
-test("a validated callback hands off identity internally and returns only the fixed redirect and session cookie", async () => {
+test("a validated callback hands off identity internally and returns the fixed redirect with its application cookies", async () => {
   const f = createFixture();
   const first = await f.start();
   assert.deepEqual(await f.complete(first.callback()), {
@@ -244,6 +247,7 @@ test("a validated callback hands off identity internally and returns only the fi
   assert.equal(result.body, "");
   assert.match(result.cookies[0], /Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
   assert.match(result.cookies[1], /^__Host-shelfstate-v4-session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax$/);
+  assert.match(result.cookies[2], /^__Host-shelfstate-v4-csrf=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; Secure; SameSite=Lax$/);
   for (const value of [CODE, f.state.lastToken, SUBJECT, EMAIL, USER_ID, "synthetic-access", "synthetic-refresh"]) {
     assert.ok(!JSON.stringify(result).includes(value));
   }
@@ -262,13 +266,23 @@ async function signInSession(fixture, previousCookie) {
   const flow = await fixture.start();
   const reply = await fixture.handler(flow.callback(CODE, [flow.cookie, ...(previousCookie ? [previousCookie] : [])]));
   assert.equal(reply.statusCode, 303);
-  assert.equal(reply.cookies.length, 2);
+  assert.equal(reply.cookies.length, 3);
   const cookie = reply.cookies[1].split(";")[0];
+  const csrfCookie = reply.cookies[2].split(";")[0];
+  const csrfToken = csrfCookie.slice(CSRF_COOKIE.length + 1);
   const identifier = cookie.slice(SESSION_COOKIE.length + 1);
   const pk = sessionKey(identifier);
   const item = fixture.memory.items.get("auth-table\u0000" + pk);
   assert.ok(item);
-  return { cookie, identifier, pk, item };
+  return { cookie, csrfCookie, csrfToken, identifier, pk, item };
+}
+
+function logoutEvent(cookie, csrfToken, origin = APPLICATION_ORIGIN) {
+  return {
+    ...event(LOGOUT_PATH, "", [cookie]),
+    requestContext: { http: { method: "POST" } },
+    headers: { origin, [CSRF_HEADER]: csrfToken },
+  };
 }
 
 test("WP-012 creates a fresh hashed session and exposes only the current account principal", async () => {
@@ -276,7 +290,8 @@ test("WP-012 creates a fresh hashed session and exposes only the current account
   const first = await signInSession(f);
   const second = await signInSession(f, first.cookie);
   assert.notEqual(first.identifier, second.identifier);
-  const { cookie, identifier, item } = second;
+  assert.notEqual(first.csrfToken, second.csrfToken);
+  const { cookie, csrfToken, identifier, item } = second;
   assert.equal(item.sessionIdHash, hashOpaqueIdentifier(identifier));
   assert.equal(item.cognitoSubjectHash, hashIdentitySubject(SUBJECT));
   assert.equal(item.sessionVersion, ACCOUNT.sessionVersion);
@@ -284,6 +299,8 @@ test("WP-012 creates a fresh hashed session and exposes only the current account
   assert.equal(item.absoluteExpiresAt, timestamp(30 * DAY));
   assert.equal(item.cleanupAfterEpochSeconds, (CLOCK + 30 * DAY) / 1000);
   assert.ok(!JSON.stringify(item).includes(identifier));
+  assert.equal(item.csrfTokenHash, hashOpaqueIdentifier(csrfToken));
+  assert.ok(!JSON.stringify(item).includes(csrfToken));
   assert.deepEqual(JSON.parse(item.serverTokenBundle), {
     id_token: f.state.lastToken, access_token: "synthetic-access", refresh_token: "synthetic-refresh",
   });
@@ -298,6 +315,108 @@ test("WP-012 creates a fresh hashed session and exposes only the current account
   assert.equal(reply.headers["Content-Type"], "application/json");
   assert.equal(reply.cookies, undefined);
   assert.deepEqual(JSON.parse(reply.body), { userId: USER_ID, role: "ADMIN" });
+});
+
+test("WP-012 CSRF stays bound across sign-ins and logout revokes only the current session", async () => {
+  const f = createFixture();
+  const first = await signInSession(f);
+  const replacement = await signInSession(f, first.cookie);
+  const stale = await f.handler(logoutEvent(replacement.cookie, first.csrfToken));
+  assert.equal(stale.statusCode, 403);
+  assert.equal(stale.cookies, undefined);
+  assert.equal(f.memory.calls.filter(({ operation }) => operation === "DeleteItem").length, 0);
+
+  const request = logoutEvent(replacement.cookie, replacement.csrfToken);
+  const reply = await f.handler(request);
+  assert.equal(reply.statusCode, 204);
+  assert.equal(reply.headers["Cache-Control"], "no-store");
+  assert.equal(reply.body, "");
+  assert.deepEqual(reply.cookies, [
+    SESSION_COOKIE + "=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+    CSRF_COOKIE + "=; Path=/; Max-Age=0; Secure; SameSite=Lax",
+  ]);
+  const stored = await f.memory.execute("GetItem", { TableName: "auth-table", Key: { pk: replacement.pk } });
+  assert.equal(stored.Item, undefined);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [replacement.cookie]))).statusCode, 401);
+  assert.equal((await f.handler(request)).statusCode, 401);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [first.cookie]))).statusCode, 200);
+  const deletes = f.memory.calls.filter(({ operation }) => operation === "DeleteItem");
+  assert.deepEqual(deletes.map(({ input }) => input.Key), [{ pk: replacement.pk }]);
+  assert.equal(deletes[0].input.ExpressionAttributeValues[":csrf"], hashOpaqueIdentifier(replacement.csrfToken));
+  assert.ok(!JSON.stringify(deletes).includes(replacement.csrfToken));
+});
+
+test("WP-012 logout requires POST, the exact Origin and a valid CSRF header", async () => {
+  const f = createFixture();
+  const { cookie, csrfCookie, csrfToken } = await signInSession(f);
+  const request = logoutEvent(cookie, csrfToken);
+  for (const method of ["GET", "HEAD", "DELETE", "OPTIONS"]) {
+    assert.equal((await f.handler({ ...request, requestContext: { http: { method } } })).statusCode, 404);
+  }
+
+  const { origin, ...withoutOrigin } = request.headers;
+  const invalidOrigins = ["null", "http://dev.shelfstate.codecorax.com", origin + "/", "https://codecorax.com",
+    origin + ".example.invalid", origin + "," + origin];
+  for (const headers of [withoutOrigin, ...invalidOrigins.map(origin => ({ ...request.headers, origin }))]) {
+    assert.equal((await f.handler({ ...request, headers })).statusCode, 403);
+  }
+  const invalidTokens = ["bad", generateOpaqueIdentifier(), csrfToken + "," + csrfToken];
+  for (const headers of [{ origin }, ...invalidTokens.map(token => ({ origin, [CSRF_HEADER]: token }))]) {
+    const reply = await f.handler({ ...request, headers, cookies: [cookie, csrfCookie] });
+    assert.equal(reply.statusCode, 403);
+    assert.equal(reply.headers["Cache-Control"], "no-store");
+    assert.deepEqual(JSON.parse(reply.body), { code: "REQUEST_FORBIDDEN", message: "Request forbidden." });
+    assert.equal(reply.cookies, undefined);
+  }
+  assert.ok(!f.memory.calls.some(({ operation }) => operation === "DeleteItem"));
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [cookie]))).statusCode, 200);
+});
+
+test("WP-012 logout denies missing, expired, revoked and account-ineligible sessions", async () => {
+  const f = createFixture();
+  const { cookie, csrfToken, pk } = await signInSession(f);
+  const request = logoutEvent(cookie, csrfToken);
+  assert.equal((await f.handler({ ...request, cookies: [] })).statusCode, 401);
+  assert.equal((await f.handler({ ...request, cookies: [cookie, cookie] })).statusCode, 401);
+  for (const account of [undefined, { ...ACCOUNT, status: "DISABLED" }, { ...ACCOUNT, sessionVersion: 1 }]) {
+    f.state.account = account;
+    assert.equal((await f.handler(request)).statusCode, 401);
+  }
+  f.state.account = ACCOUNT;
+  f.state.now = CLOCK + 7 * DAY;
+  assert.equal((await f.handler(request)).statusCode, 401);
+  assert.ok(!f.memory.calls.some(({ operation }) => operation === "DeleteItem"));
+  f.state.now = CLOCK + DAY;
+  await f.memory.execute("DeleteItem", { TableName: "auth-table", Key: { pk } });
+  const revoked = await f.handler(request);
+  assert.equal(revoked.statusCode, 401);
+  assert.equal(revoked.cookies, undefined);
+});
+
+test("WP-012 concurrent logout allows only one successful revocation", async () => {
+  const f = createFixture();
+  const { cookie, csrfToken } = await signInSession(f);
+  const request = logoutEvent(cookie, csrfToken);
+  const replies = await Promise.all([f.handler(request), f.handler(request)]);
+  assert.deepEqual(replies.map(({ statusCode }) => statusCode).sort(), [204, 401]);
+  assert.equal(replies.find(({ statusCode }) => statusCode === 401).cookies, undefined);
+});
+
+test("WP-012 logout storage errors preserve cookies and withhold secrets from responses and logs", async t => {
+  const f = createFixture();
+  const { cookie, csrfToken, identifier } = await signInSession(f);
+  const log = t.mock.method(console, "log", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  f.state.beforeSessionOperation = operation => {
+    if (operation === "DeleteItem") throw new Error([csrfToken, identifier, f.state.lastToken].join(" "));
+  };
+  const result = await f.handler(logoutEvent(cookie, csrfToken));
+  assert.equal(result.statusCode, 503);
+  assert.equal(result.cookies, undefined);
+  assert.deepEqual(JSON.parse(result.body), { code: "SESSION_UNAVAILABLE", message: "Session unavailable." });
+  assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [cookie]))).statusCode, 200);
 });
 
 test("WP-012 does not issue a session after account resolution crosses the OAuth deadline", async () => {
@@ -578,12 +697,13 @@ test("terminal response handling doesn't log or serialize provider and persisten
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
-test("the Lambda routes verified OAuth through provisioning, session creation and current-session authorization", async (t) => {
+test("the Lambda routes verified OAuth through provisioning, session authorization and protected logout", async (t) => {
   const f = createFixture();
   const fixedNow = Math.floor(Date.now() / 1000);
   f.state.claims = { iat: fixedNow, exp: fixedNow + 300 };
   const commands = {
-    GetCommand: "GetItem", PutCommand: "PutItem", UpdateCommand: "UpdateItem", TransactWriteCommand: "TransactWriteItems",
+    DeleteCommand: "DeleteItem", GetCommand: "GetItem", PutCommand: "PutItem",
+    UpdateCommand: "UpdateItem", TransactWriteCommand: "TransactWriteItems",
   };
   t.mock.method(DynamoDBDocumentClient.prototype, "send", (command) =>
     f.memory.execute(commands[command.constructor.name], command.input));
@@ -642,6 +762,14 @@ test("the Lambda routes verified OAuth through provisioning, session creation an
     assert.equal(current.statusCode, 200);
     assert.deepEqual(JSON.parse(current.body), { userId: provision[0].Put.Item.userId, role: "USER" });
     assert.ok(f.memory.calls.filter(({ operation }) => operation === "GetItem").every(({ input }) => input.ConsistentRead));
+    const csrfCookie = finished.cookies[2].split(";")[0];
+    const csrfToken = csrfCookie.slice(CSRF_COOKIE.length + 1);
+    assert.equal((await lambdaHandler(logoutEvent(cookie, csrfToken))).statusCode, 204);
+    const revoke = f.memory.calls.at(-1);
+    assert.equal(revoke.operation, "DeleteItem");
+    assert.equal(revoke.input.TableName, env.SHELFSTATE_SESSION_AUTH_TABLE);
+    assert.equal(revoke.input.Key.pk, sessionKey(cookie.slice(SESSION_COOKIE.length + 1)));
+    assert.equal((await lambdaHandler(event(CURRENT_SESSION_PATH, "", [cookie]))).statusCode, 401);
     assertFailure(await lambdaHandler(event(CALLBACK_PATH, query, [start.cookies[0].split(";")[0]])));
     assert.equal(f.memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
   } finally {
@@ -848,16 +976,24 @@ test("WP-011 recovers the committed account after a transaction conflict and a l
   assert.equal(f.count("IdentityMap"), 1);
 });
 
-test("the OpenAPI fragment describes the three GET routes and only the public session principal", async () => {
+test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF and Origin for POST logout", async () => {
   const raw = await readFile(new URL("../contracts/oauth.openapi.json", import.meta.url), "utf8");
   const spec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH]);
-  assert.ok(Object.values(spec.paths).every(path => Object.keys(path).join() === "get"));
+  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGOUT_PATH]);
+  for (const path of [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH]) assert.deepEqual(Object.keys(spec.paths[path]), ["get"]);
   const current = spec.paths[CURRENT_SESSION_PATH].get;
   assert.deepEqual(current.security, [{ applicationSession: [] }]);
   assert.equal(spec.components.securitySchemes.applicationSession.name, SESSION_COOKIE);
   assert.deepEqual(Object.keys(current.responses), ["200", "401", "503"]);
   assert.deepEqual(Object.keys(current.responses["200"].content["application/json"].schema.properties), ["userId", "role"]);
+  assert.deepEqual(Object.keys(spec.paths[LOGOUT_PATH]), ["post"]);
+  const logout = spec.paths[LOGOUT_PATH].post;
+  assert.deepEqual(logout.security, [{ applicationSession: [], sessionCsrf: [] }]);
+  assert.equal(spec.components.securitySchemes.sessionCsrf.name.toLowerCase(), CSRF_HEADER);
+  assert.equal(logout.parameters[0].name, "Origin");
+  assert.equal(logout.parameters[0].required, true);
+  assert.equal(logout.parameters[0].schema.const, APPLICATION_ORIGIN);
+  assert.deepEqual(Object.keys(logout.responses), ["204", "401", "403", "503"]);
   assert.equal(spec.paths[LOGIN_PATH].get.parameters[0].schema.enum[0], "/");
   assert.ok(!/id_token|access_token|refresh_token|externalIdentity|pkceVerifier/.test(raw));
 });

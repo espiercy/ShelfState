@@ -198,7 +198,7 @@
                 }
               },
               "Set-Cookie": {
-                "description": "Two Set-Cookie fields expire the transient browser binding and set __Host-shelfstate-v4-session. The application cookie uses Path=/, Secure, HttpOnly and SameSite=Lax. Session expiry is enforced by the server.",
+                "description": "Three Set-Cookie fields expire the transient browser binding and issue the HttpOnly __Host-shelfstate-v4-session and the browser-readable __Host-shelfstate-v4-csrf. Both new cookies are host-only and use Path=/, Secure and SameSite=Lax.",
                 "schema": {
                   "type": "string"
                 }
@@ -365,6 +365,55 @@
           }
         }
       }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "logoutCurrentDevelopmentSession",
+        "summary": "Revoke the current application session",
+        "description": "Send the value of the __Host-shelfstate-v4-csrf cookie in X-CSRF-Token. The server verifies the token against the authenticated session. Send no request body.",
+        "security": [{ "applicationSession": [], "sessionCsrf": [] }],
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "const": "https://dev.shelfstate.codecorax.com" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Current session revoked",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "Set-Cookie": {
+                "description": "Two Set-Cookie fields expire the application session and CSRF cookies.",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/401" },
+          "403": {
+            "description": "Origin or session CSRF proof rejected",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": { "const": "REQUEST_FORBIDDEN" },
+                    "message": { "const": "Request forbidden." }
+                  }
+                }
+              }
+            }
+          },
+          "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
+        }
+      }
     }
   },
   "components": {
@@ -373,6 +422,12 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-shelfstate-v4-session"
+      },
+      "sessionCsrf": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token",
+        "description": "Session-bound CSRF value from the browser-readable __Host-shelfstate-v4-csrf cookie."
       }
     },
     "headers": {

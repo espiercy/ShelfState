@@ -1,17 +1,22 @@
 import { createHash } from "node:crypto";
 import {
+  APPLICATION_ORIGIN,
   AUTH_BINDING_COOKIE,
   AUTH_TRANSACTION_SECONDS,
   CALLBACK_PATH,
+  CSRF_COOKIE,
+  CSRF_HEADER,
   CURRENT_SESSION_PATH,
   isLoginReturnPath,
   LOGIN_PATH,
   LOGIN_RETURN_PATHS,
+  LOGOUT_PATH,
+  OPAQUE_BROWSER_VALUE,
   SESSION_COOKIE,
 } from "../../contracts/oauth.mjs";
 import { createAuthTransaction, generateOpaqueIdentifier, SESSION_ABSOLUTE_MILLISECONDS } from "../../contracts/identity-session.mjs";
 
-const OPAQUE_VALUE = /^[A-Za-z0-9_-]{43}$/;
+const SESSION_COOKIE_SECONDS = SESSION_ABSOLUTE_MILLISECONDS / 1000;
 const RESPONSE_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",
@@ -21,7 +26,7 @@ function hostCookie(name, value, maxAge) {
   // The __Host- prefix enforces host-only storage and prevents domain-cookie
   // shadowing. Browsers require Path=/ for this prefix.
   return name + "=" + value + "; Path=/; Max-Age=" + maxAge
-    + "; Secure; HttpOnly; SameSite=Lax";
+    + "; Secure" + (name === CSRF_COOKIE ? "" : "; HttpOnly") + "; SameSite=Lax";
 }
 
 const CLEAR_BINDING = hostCookie(AUTH_BINDING_COOKIE, "", 0);
@@ -38,7 +43,7 @@ function readOpaqueCookie(cookies, name) {
       }
     }
   }
-  return values.length === 1 && OPAQUE_VALUE.test(values[0]) ? values[0] : undefined;
+  return values.length === 1 && OPAQUE_BROWSER_VALUE.test(values[0]) ? values[0] : undefined;
 }
 
 function readQuery(raw) {
@@ -71,6 +76,18 @@ function oauthFailure(statusCode = 400) {
 
 function sessionUnavailable() {
   return response(503, { json: { code: "SESSION_UNAVAILABLE", message: "Session unavailable." } });
+}
+
+function authRequired() {
+  return response(401, { json: { code: "AUTH_REQUIRED", message: "Authentication required." } });
+}
+
+function requestForbidden() {
+  return response(403, { json: { code: "REQUEST_FORBIDDEN", message: "Request forbidden." } });
+}
+
+function isLogoutRequest(event) {
+  return event?.version === "2.0" && event.rawPath === LOGOUT_PATH && event.requestContext?.http?.method === "POST";
 }
 
 export function createOAuthHandlers({ authTransactions, applicationSessions, provider, resolveAccount, now = () => new Date() }) {
@@ -112,12 +129,12 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
     }
   }
 
-  // The result is private to the backend. The HTTP adapter exposes only a redirect.
+  // The result is private to the backend. The HTTP adapter issues the redirect and cookies.
   async function complete({ rawQueryString, cookies }) {
     const query = readQuery(rawQueryString);
     const states = query.getAll("state");
     const browserBinding = readOpaqueCookie(cookies, AUTH_BINDING_COOKIE);
-    if (states.length !== 1 || !OPAQUE_VALUE.test(states[0]) || !browserBinding) {
+    if (states.length !== 1 || !OPAQUE_BROWSER_VALUE.test(states[0]) || !browserBinding) {
       throw new Error("OAuth callback did not bind to a login attempt.");
     }
 
@@ -159,10 +176,26 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
         return sessionUnavailable();
       }
     }
-    return response(401, { json: { code: "AUTH_REQUIRED", message: "Authentication required." } });
+    return authRequired();
+  }
+
+  async function logout(event) {
+    if (event.headers?.origin !== APPLICATION_ORIGIN) return requestForbidden();
+    const sessionIdentifier = readOpaqueCookie(event.cookies, SESSION_COOKIE);
+    if (!sessionIdentifier) return authRequired();
+
+    try {
+      const outcome = await applicationSessions.logout({ sessionIdentifier, csrfToken: event.headers[CSRF_HEADER] });
+      if (outcome === "forbidden") return requestForbidden();
+      if (outcome !== "revoked") return authRequired();
+      return response(204, { cookies: [hostCookie(SESSION_COOKIE, "", 0), hostCookie(CSRF_COOKIE, "", 0)] });
+    } catch {
+      return sessionUnavailable();
+    }
   }
 
   async function handler(event) {
+    if (isLogoutRequest(event)) return logout(event);
     if (event?.version === "2.0" && event.requestContext?.http?.method === "GET") {
       if (event.rawPath === LOGIN_PATH) return begin(event.rawQueryString);
       if (event.rawPath === CALLBACK_PATH) {
@@ -173,14 +206,18 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
           return oauthFailure();
         }
         try {
-          const sessionIdentifier = await applicationSessions.issue({
+          const { sessionIdentifier, csrfToken } = await applicationSessions.issue({
             account: result.account,
             cognitoSubject: result.externalIdentity.subject,
             serverTokenBundle: provider.serverTokenBundle(result.externalIdentity),
           });
           return response(303, {
             location: result.returnPath,
-            cookies: [CLEAR_BINDING, hostCookie(SESSION_COOKIE, sessionIdentifier, SESSION_ABSOLUTE_MILLISECONDS / 1000)],
+            cookies: [
+              CLEAR_BINDING,
+              hostCookie(SESSION_COOKIE, sessionIdentifier, SESSION_COOKIE_SECONDS),
+              hostCookie(CSRF_COOKIE, csrfToken, SESSION_COOKIE_SECONDS),
+            ],
           });
         } catch {
           return oauthFailure(503);
@@ -195,7 +232,8 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
 }
 
 export function oauthUnavailable(event) {
-  if (event?.version === "2.0" && event.rawPath === CURRENT_SESSION_PATH && event.requestContext?.http?.method === "GET") {
+  if (isLogoutRequest(event)
+    || (event?.version === "2.0" && event.rawPath === CURRENT_SESSION_PATH && event.requestContext?.http?.method === "GET")) {
     return sessionUnavailable();
   }
   return oauthFailure(503);

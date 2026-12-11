@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { createIdentityAccountRepository } from "../persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../persistence/session-auth-repository.mjs";
 import { createAccountProvisioner } from "./account-provisioning.mjs";
@@ -8,7 +8,7 @@ import { createCognitoOAuth } from "./cognito-oauth.mjs";
 import { createOAuthHandlers, oauthUnavailable } from "./oauth-handlers.mjs";
 
 const commands = Object.freeze({
-  GetItem: GetCommand, PutItem: PutCommand, UpdateItem: UpdateCommand, TransactWriteItems: TransactWriteCommand,
+  DeleteItem: DeleteCommand, GetItem: GetCommand, PutItem: PutCommand, UpdateItem: UpdateCommand, TransactWriteItems: TransactWriteCommand,
 });
 let runtime;
 

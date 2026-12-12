@@ -56,9 +56,9 @@ Detailed package rules remain in
   The initial implementation uses five minutes from `auth_time` as the freshness window, capped
   by the existing idle and absolute deadlines. Sensitive operations can use `requireFreshMutation`
   after checking the request Origin and method.
-- A separately authorized deployment needs API routes and invoke permissions, scoped runtime
-  access to the existing `SESSION#` family and the account version update, and CloudFront
-  `/api/*` POST support. The current edge configuration allows GET and HEAD on that path.
+- The [WP-012 integration package](../v4/infrastructure/README.md#wp-012-development-integration) prepares
+  the five API routes, four exact CloudFront POST path behaviors, scoped runtime access and Cognito
+  rotation for three existing development stacks. AWS deployment remains a separate authorization.
 
 - The private WP-010 browser acceptance record is under
   `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`

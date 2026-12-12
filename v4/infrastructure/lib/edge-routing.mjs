@@ -3,13 +3,14 @@ import { addStaticEdge } from "./static-edge.mjs";
 import {
   ALL_VIEWER_EXCEPT_HOST_HEADER_POLICY_ID,
   CACHING_DISABLED_POLICY_ID,
+  CLOUDFRONT_POST_METHODS,
   assertEdgeRoutingBindings,
 } from "../bootstrap/edge-routing-contract.mjs";
 import { target } from "../bootstrap/initialization.mjs";
 
 // Prospective initial combined template only. It neither discovers nor imports
 // prior live resources, and the explicit bindings are shape checks, not provenance.
-export function addEdgeRouting(stack, config, bindings) {
+export function addEdgeRouting(stack, config, bindings, postPaths = []) {
   assert.equal(config.environmentName, "dev");
   const t = target(config.accountId, "edge-routing");
   assert.equal(stack.stackName, t.name);
@@ -29,7 +30,7 @@ export function addEdgeRouting(stack, config, bindings) {
       },
     },
   ];
-  distribution.distributionConfig.cacheBehaviors = [{
+  const apiBehavior = {
     pathPattern: "/api/*",
     targetOriginId: "api",
     allowedMethods: ["GET", "HEAD"],
@@ -37,5 +38,9 @@ export function addEdgeRouting(stack, config, bindings) {
     viewerProtocolPolicy: "https-only",
     cachePolicyId: CACHING_DISABLED_POLICY_ID,
     originRequestPolicyId: ALL_VIEWER_EXCEPT_HOST_HEADER_POLICY_ID,
-  }];
+  };
+  distribution.distributionConfig.cacheBehaviors = [
+    ...postPaths.map(pathPattern => ({ ...apiBehavior, pathPattern, allowedMethods: [...CLOUDFRONT_POST_METHODS] })),
+    apiBehavior,
+  ];
 }

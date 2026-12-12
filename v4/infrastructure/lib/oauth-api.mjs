@@ -6,12 +6,14 @@ import { CfnLogGroup } from "aws-cdk-lib/aws-logs";
 import {
   ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_BOUNDARY_ARN, AUTH_DATA_POLICY_ARN, AUTH_ENV, AUTH_LOG_NAME,
   AUTH_NAME, AUTH_PATHS, AUTH_PROVISIONING_ENV, AUTH_PROVISIONING_POLICY_NAME, AUTH_REGION, AUTH_TIMEOUT,
-  oauthAccountProvisioningPolicy, oauthCode, oauthLogWrites,
+  AUTH_SESSION_POLICY_NAME, AUTH_SESSION_ROUTES, SESSION_INTEGRATION_PHASE,
+  oauthAccountProvisioningPolicy, oauthCode, oauthLogWrites, oauthSessionPolicy,
 } from "../bootstrap/oauth-api-model.mjs";
 
 export function addOAuthApi(stack, api, asset, phase) {
   const code = oauthCode(asset, phase);
-  const provisioning = phase === ACCOUNT_PROVISIONING_PHASE;
+  const sessions = phase === SESSION_INTEGRATION_PHASE;
+  const provisioning = phase === ACCOUNT_PROVISIONING_PHASE || sessions;
   const stable = (resource, id) => { resource.overrideLogicalId(id); return resource; };
   const logs = stable(new CfnLogGroup(stack, "AuthLogGroup", {
     logGroupName: AUTH_LOG_NAME, retentionInDays: 7,
@@ -25,6 +27,7 @@ export function addOAuthApi(stack, api, asset, phase) {
     policies: [
       { policyName: "AuthLogWrites", policyDocument: oauthLogWrites() },
       ...(provisioning ? [{ policyName: AUTH_PROVISIONING_POLICY_NAME, policyDocument: oauthAccountProvisioningPolicy() }] : []),
+      ...(sessions ? [{ policyName: AUTH_SESSION_POLICY_NAME, policyDocument: oauthSessionPolicy() }] : []),
     ],
   }), "AuthRole");
   const handler = stable(new CfnFunction(stack, "AuthFunction", {
@@ -40,16 +43,18 @@ export function addOAuthApi(stack, api, asset, phase) {
     apiId: api.ref, integrationType: "AWS_PROXY", integrationMethod: "POST", integrationUri: handler.attrArn,
     payloadFormatVersion: "2.0", timeoutInMillis: AUTH_TIMEOUT * 1000,
   }), "AuthIntegration");
-  for (const [kind, path] of Object.entries(AUTH_PATHS)) {
+  const routes = Object.entries(AUTH_PATHS).map(([kind, path]) => [kind, `GET ${path}`]);
+  if (sessions) routes.push(...Object.entries(AUTH_SESSION_ROUTES));
+  for (const [kind, routeKey] of routes) {
     const permissionId = `Auth${kind}InvokePermission`;
     const permission = stable(new CfnPermission(stack, permissionId, {
       action: "lambda:InvokeFunction", functionName: handler.attrArn, principal: "apigateway.amazonaws.com",
       sourceAccount: AUTH_ACCOUNT,
-      sourceArn: Fn.join("", [`arn:aws:execute-api:${AUTH_REGION}:${AUTH_ACCOUNT}:`, api.ref, `/$default/GET${path}`]),
+      sourceArn: Fn.join("", [`arn:aws:execute-api:${AUTH_REGION}:${AUTH_ACCOUNT}:`, api.ref, `/$default/${routeKey.replace(" ", "")}`]),
     }), permissionId);
     const routeId = `Auth${kind}Route`;
     const route = stable(new CfnRoute(stack, routeId, {
-      apiId: api.ref, routeKey: `GET ${path}`, authorizationType: "NONE",
+      apiId: api.ref, routeKey, authorizationType: "NONE",
       target: Fn.join("/", ["integrations", integration.ref]),
     }), routeId);
     route.addResourceDependency(permission);

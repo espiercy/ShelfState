@@ -7,6 +7,7 @@ import { staticEdgeTypes, assertStaticEdgeBindings, assertStaticEdgeTemplate } f
 export const EDGE_ROUTING_REVIEW_SCHEMA = "shelfstate.wp007-edge-routing-review/v1";
 export const CACHING_DISABLED_POLICY_ID = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
 export const ALL_VIEWER_EXCEPT_HOST_HEADER_POLICY_ID = "b689b0a8-53d0-40ab-baf2-68738e2966ac";
+export const CLOUDFRONT_POST_METHODS = Object.freeze(["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"]);
 
 export function edgeRoutingTypes(phase) {
   assert.equal(phase, "edge-routing", "Unsupported edge routing phase");

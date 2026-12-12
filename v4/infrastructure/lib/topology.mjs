@@ -11,7 +11,8 @@ import { addEdgeWaf } from "./edge-waf.mjs";
 import { addIdentitySessionPersistence } from "./identity-session.mjs";
 import { addDevCognitoLogin } from "./cognito-login.mjs";
 import { addOAuthApi } from "./oauth-api.mjs";
-import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, oauthCode } from "../bootstrap/oauth-api-model.mjs";
+import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, oauthCode, SESSION_INTEGRATION_PHASE } from "../bootstrap/oauth-api-model.mjs";
+import { assertWp012Development, WP012_EDGE_BINDINGS, WP012_POST_PATHS } from "../bootstrap/wp012-integration.mjs";
 
 import { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
 export { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
@@ -34,7 +35,8 @@ function stackEnvironment(config, region) {
 export function createEnvironmentTopology(app, config, options = {}) {
   assert.ok(Object.keys(options).every(key => ["implementationPhase", "initializationPhase", "initializationBindings"].includes(key)), "Unsupported topology option");
   const phase = options.initializationPhase;
-  const oauthPhase = phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE;
+  const sessions = phase === SESSION_INTEGRATION_PHASE;
+  const oauthPhase = phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE || sessions;
   const implementationPhase = options.implementationPhase;
   assert.ok(!(phase && implementationPhase), "Initialization and implementation phases cannot be combined");
   if (implementationPhase !== undefined) {
@@ -50,6 +52,7 @@ export function createEnvironmentTopology(app, config, options = {}) {
   else if (phase === "edge-routing") assertEdgeRoutingBindings(options.initializationBindings, config.accountId);
   else if (oauthPhase) {
     assert.equal(config.accountId, AUTH_ACCOUNT);
+    if (sessions) assertWp012Development(config);
     oauthCode(options.initializationBindings, phase);
   } else assert.ok(!Object.hasOwn(options, "initializationBindings"), "External bindings require a supported phase");
   if (phase !== undefined) {
@@ -92,6 +95,7 @@ export function createEnvironmentTopology(app, config, options = {}) {
     }
 
     stacks.set(definition.key, stack);
+    if (sessions) stack.node.setContext("aws:cdk:enable-path-metadata", false);
     if (definition.key === "library-api" && (oauthPhase || ["api-parent", "api-children"].includes(phase))) {
       const apiPhase = oauthPhase ? "api-children" : phase;
       stack.templateOptions.description = "ShelfState V4 dev library-api (WP-007 local preparation)";
@@ -112,11 +116,11 @@ export function createEnvironmentTopology(app, config, options = {}) {
       stack.templateOptions.metadata.ShelfState.InitializationPhase = phase;
       addStaticEdge(stack, config, options.initializationBindings);
     }
-    if (definition.key === "edge-delivery" && phase === "edge-routing") {
+    if (definition.key === "edge-delivery" && (phase === "edge-routing" || sessions)) {
       stack.templateOptions.description = "ShelfState V4 dev edge-delivery (WP-007 local preparation)";
       stack.templateOptions.metadata.ShelfState.WorkPackage = "WP-007";
-      stack.templateOptions.metadata.ShelfState.InitializationPhase = phase;
-      addEdgeRouting(stack, config, options.initializationBindings);
+      stack.templateOptions.metadata.ShelfState.InitializationPhase = "edge-routing";
+      addEdgeRouting(stack, config, sessions ? WP012_EDGE_BINDINGS : options.initializationBindings, sessions ? WP012_POST_PATHS : []);
     }
     if (definition.key === "identity-session" && implementationPhase === "identity-session") {
       stack.templateOptions.description = `ShelfState V4 ${config.environmentName} identity/session persistence (WP-008 repository candidate; not deployed)`;
@@ -144,7 +148,7 @@ export function createEnvironmentTopology(app, config, options = {}) {
     stacks.set("edge-waf", stack);
   }
 
-  if (implementationPhase === "cognito-login") {
+  if (implementationPhase === "cognito-login" || sessions) {
     const stack = new Stack(app, constructId(config, "cognito-login"), {
       description: "ShelfState V4 dev Cognito login (WP-009 local inspection)",
       env: stackEnvironment(config, config.primaryRegion),
@@ -153,10 +157,11 @@ export function createEnvironmentTopology(app, config, options = {}) {
     });
     stack.templateOptions.metadata = { ShelfState: {
       Capability: "cognito-login", Environment: "dev", Region: config.primaryRegion,
-      WorkPackage: "WP-009", ImplementationPhase: implementationPhase,
+      WorkPackage: "WP-009", ImplementationPhase: "cognito-login",
     } };
+    if (sessions) stack.node.setContext("aws:cdk:enable-path-metadata", true);
     for (const [key, value] of Object.entries(tags)) Tags.of(stack).add(key, value);
-    addDevCognitoLogin(stack, config);
+    addDevCognitoLogin(stack, config, { rotateRefreshTokens: sessions });
     stacks.set("cognito-login", stack);
   }
 

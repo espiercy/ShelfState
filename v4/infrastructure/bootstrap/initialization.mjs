@@ -291,21 +291,39 @@ export function executionPolicies(account, phase, mode, bindings, retainedPhases
 // must have the same cap or be denied stack mutation before expansion. Replacing
 // the role's broad allow alone is insufficient. This does not install a boundary.
 export function callerWindowCap(account, phase, regionalRole, changeSetName, state, executionBinding) {
-  const t = target(account, phase); assert.ok(REGIONS.includes(regionalRole));
+  const t = target(account, phase);
   const cognitoPhase = phase === "cognito-login";
   const provisioningPhase = phase === ACCOUNT_PROVISIONING_PHASE;
   const oauthPhase = phase === "oauth-api" || provisioningPhase;
-  const bounded = cognitoPhase || oauthPhase;
   const prefix = provisioningPhase ? "wp011" : oauthPhase ? "wp010" : cognitoPhase ? "wp009" : phase === "identity-session" ? "wp008" : "wp007";
+  return buildCallerWindow({ ...t, ...(oauthPhase && { stackArn: AUTH_STACK_ARN }) }, regionalRole, changeSetName,
+    state, executionBinding, { cognitoPhase, oauthPhase, prefix });
+}
+
+// WP-012 reuses the existing exact-stack UPDATE window. Its integration
+// contract selects the physical stack and derives the change-set name.
+export function callerWindowCapForUpdate(account, stackArn, regionalRole, changeSetName, state, changeSetId) {
+  const t = target(account, ACCOUNT_PROVISIONING_PHASE);
+  const prefix = changeSetName.split("-").slice(0, 2).join("-");
+  const name = { "wp012-api": "library-api", "wp012-cognito": "cognito-login", "wp012-edge": "edge-delivery" }[prefix];
+  assert.ok(name, "Expected a WP-012 update component");
+  assertCognitoLoginPhysicalArn(stackArn, `arn:aws:cloudformation:${t.region}:${account}:stack/shelfstate-v4-dev-${name}/`);
+  return buildCallerWindow({ ...t, stackArn }, regionalRole, changeSetName, state, { stackArn, changeSetId }, { oauthPhase: true, prefix });
+}
+
+function buildCallerWindow(t, regionalRole, changeSetName, state, executionBinding, { cognitoPhase = false, oauthPhase = false, prefix }) {
+  const { account } = t;
+  assert.ok(REGIONS.includes(regionalRole));
+  const bounded = cognitoPhase || oauthPhase;
   assert.match(changeSetName, new RegExp(`^${prefix}-[a-f0-9]{64}$`));
   assert.ok(["prepare", "execute", "closed"].includes(state));
   if (regionalRole !== t.region || state === "closed") return doc([
     { Sid: "NoInitializationFromThisRole", Effect: "Deny", Action: ["cloudformation:*", "iam:PassRole"], Resource: "*" },
   ]);
-  let stackResource = oauthPhase ? AUTH_STACK_ARN : t.stackArn;
+  let stackResource = t.stackArn;
   if (bounded && state === "execute") {
     object(executionBinding, ["stackArn", "changeSetId"], "Reviewed immutable execution binding");
-    if (oauthPhase) assert.equal(executionBinding.stackArn, AUTH_STACK_ARN);
+    if (oauthPhase) assert.equal(executionBinding.stackArn, t.stackArn);
     else assertCognitoLoginPhysicalArn(executionBinding.stackArn, t.stackArn.slice(0, -1));
     assertCognitoLoginPhysicalArn(executionBinding.changeSetId,
       `arn:aws:cloudformation:${t.region}:${account}:changeSet/${changeSetName}/`);

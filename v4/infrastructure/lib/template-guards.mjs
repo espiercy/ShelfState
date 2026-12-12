@@ -8,7 +8,8 @@ import { assertEdgeWafTemplate } from "../bootstrap/edge-waf-contract.mjs";
 import { assertIdentitySessionTemplate } from "../bootstrap/identity-session-contract.mjs";
 import { assertDevCognitoLoginTemplate } from "../bootstrap/cognito-login-contract.mjs";
 import { assertOAuthApiTemplate } from "../bootstrap/oauth-api-contract.mjs";
-import { ACCOUNT_PROVISIONING_PHASE } from "../bootstrap/oauth-api-model.mjs";
+import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_REGION } from "../bootstrap/oauth-api-model.mjs";
+import { assertWp012Development, assertWp012Template, WP012_COMPONENTS } from "../bootstrap/wp012-integration.mjs";
 
 export const STATEFUL_POLICY_METADATA = "ShelfStateStatefulPolicy";
 
@@ -283,6 +284,24 @@ export function validateDevCognitoLoginAssembly(assembly, config) {
     "Cognito login must not depend on other application stacks");
   assertStatefulResourceSafeguards(artifact.template, "dev");
   assertDevCognitoLoginTemplate(artifact.template, config);
+}
+
+export function validateWp012Assembly(assembly, config, asset) {
+  assertWp012Development(config);
+  assert.equal(assembly.stacks.length, CAPABILITY_DEFINITIONS.length + 1);
+  const seen = new Set();
+  for (const artifact of assembly.stacks) {
+    const capability = artifact.template.Metadata?.ShelfState?.Capability;
+    const selected = Object.entries(WP012_COMPONENTS).find(([, props]) => props.capability === capability);
+    const definition = CAPABILITY_DEFINITIONS.find(item => item.key === capability);
+    assert.ok((selected || definition) && !seen.has(capability), "Unexpected WP-012 stack");
+    seen.add(capability);
+    assert.equal(artifact.stackName, `shelfstate-v4-dev-${capability}`);
+    assert.equal(artifact.environment.name, `aws://${AUTH_ACCOUNT}/${selected ? AUTH_REGION : config[definition.regionSource]}`);
+    assert.equal(artifact.terminationProtection, capability === "cognito-login");
+    if (selected) assertWp012Template(selected[0], artifact.template, config, asset);
+    else assertFoundationTemplate(artifact.template, "dev");
+  }
 }
 
 // Local inspection ONLY. The normal foundation/release validator remains empty-

@@ -6,8 +6,9 @@ import { assertCognitoLoginPhysicalArn } from "./cognito-login-contract.mjs";
 import {
   ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_API_ID, AUTH_STACK_ARN, AUTH_BOUNDARY_ARN, AUTH_DATA_POLICY_ARN, AUTH_ENV,
   AUTH_LOG_NAME, AUTH_NAME, AUTH_PATHS, AUTH_PROVISIONING_ENV, AUTH_PROVISIONING_POLICY_NAME, AUTH_REGION, AUTH_TIMEOUT,
+  AUTH_SESSION_POLICY_NAME, AUTH_SESSION_ROUTES, SESSION_INTEGRATION_PHASE,
   AUTH_WEST_BASELINE, AUTH_WEST_STEADY, oauthAccountProvisioningPolicy, oauthCode, oauthLogWrites,
-  oauthRuntimeBoundary, oauthTransactionPolicy,
+  oauthRuntimeBoundary, oauthSessionPolicy, oauthTransactionPolicy,
 } from "./oauth-api-model.mjs";
 
 export const AUTH_TYPES = Object.freeze({
@@ -20,6 +21,9 @@ export const AUTH_TYPES = Object.freeze({
   AuthLoginInvokePermission: "AWS::Lambda::Permission",
   AuthCallbackInvokePermission: "AWS::Lambda::Permission",
 });
+export const AUTH_SESSION_TYPES = Object.freeze(Object.fromEntries(Object.keys(AUTH_SESSION_ROUTES).flatMap(kind => [
+  [`Auth${kind}Route`, "AWS::ApiGatewayV2::Route"], [`Auth${kind}InvokePermission`, "AWS::Lambda::Permission"],
+])));
 
 const ref = Ref => ({ Ref });
 const arn = id => ({ "Fn::GetAtt": [id, "Arn"] });
@@ -28,7 +32,8 @@ const tags = ["Environment", "ManagedBy", "Project"].map((Key, index) =>
 
 export function assertOAuthApiTemplate(template, asset, phase = "oauth-api") {
   const code = oauthCode(asset, phase);
-  const provisioning = phase === ACCOUNT_PROVISIONING_PHASE;
+  const sessions = phase === SESSION_INTEGRATION_PHASE;
+  const provisioning = phase === ACCOUNT_PROVISIONING_PHASE || sessions;
   const baseline = structuredClone(template);
   const properties = {
     AuthLogGroup: { LogGroupName: AUTH_LOG_NAME, RetentionInDays: 7, Tags: tags },
@@ -40,6 +45,7 @@ export function assertOAuthApiTemplate(template, asset, phase = "oauth-api") {
       Policies: [
         { PolicyName: "AuthLogWrites", PolicyDocument: oauthLogWrites() },
         ...(provisioning ? [{ PolicyName: AUTH_PROVISIONING_POLICY_NAME, PolicyDocument: oauthAccountProvisioningPolicy() }] : []),
+        ...(sessions ? [{ PolicyName: AUTH_SESSION_POLICY_NAME, PolicyDocument: oauthSessionPolicy() }] : []),
       ] },
     AuthFunction: { FunctionName: AUTH_NAME, Handler: "backend/auth/handler.handler", Runtime: "nodejs24.x",
       Architectures: ["arm64"], MemorySize: 256, Timeout: AUTH_TIMEOUT, ReservedConcurrentExecutions: 2,
@@ -49,16 +55,18 @@ export function assertOAuthApiTemplate(template, asset, phase = "oauth-api") {
       IntegrationUri: arn("AuthFunction"), PayloadFormatVersion: "2.0", TimeoutInMillis: AUTH_TIMEOUT * 1000 },
   };
   const dependencies = { AuthFunction: ["AuthLogGroup"] };
-  for (const [kind, path] of Object.entries(AUTH_PATHS)) {
+  const routes = Object.entries(AUTH_PATHS).map(([kind, path]) => [kind, `GET ${path}`]);
+  if (sessions) routes.push(...Object.entries(AUTH_SESSION_ROUTES));
+  for (const [kind, routeKey] of routes) {
     const permission = `Auth${kind}InvokePermission`, route = `Auth${kind}Route`;
     dependencies[route] = [permission];
     properties[permission] = { Action: "lambda:InvokeFunction", FunctionName: arn("AuthFunction"),
       Principal: "apigateway.amazonaws.com", SourceAccount: AUTH_ACCOUNT,
-      SourceArn: { "Fn::Join": ["", [`arn:aws:execute-api:${AUTH_REGION}:${AUTH_ACCOUNT}:`, ref("Api"), `/$default/GET${path}`]] } };
-    properties[route] = { ApiId: ref("Api"), RouteKey: `GET ${path}`, AuthorizationType: "NONE",
+      SourceArn: { "Fn::Join": ["", [`arn:aws:execute-api:${AUTH_REGION}:${AUTH_ACCOUNT}:`, ref("Api"), `/$default/${routeKey.replace(" ", "")}`]] } };
+    properties[route] = { ApiId: ref("Api"), RouteKey: routeKey, AuthorizationType: "NONE",
       Target: { "Fn::Join": ["/", ["integrations", ref("AuthIntegration")]] } };
   }
-  for (const [id, Type] of Object.entries(AUTH_TYPES)) {
+  for (const [id, Type] of Object.entries(sessions ? { ...AUTH_TYPES, ...AUTH_SESSION_TYPES } : AUTH_TYPES)) {
     equal(template.Resources[id], { Type, Properties: properties[id],
       ...(dependencies[id] ? { DependsOn: dependencies[id] } : {}) }, `Unexpected ${id} resource`);
     delete baseline.Resources[id];

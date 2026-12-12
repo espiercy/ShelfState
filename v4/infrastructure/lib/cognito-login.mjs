@@ -8,7 +8,7 @@ import {
 import { DEV_COGNITO_LOGIN } from "../../contracts/cognito-login.mjs";
 import { resourceName } from "./naming.mjs";
 
-export function addDevCognitoLogin(stack, config) {
+export function addDevCognitoLogin(stack, config, { rotateRefreshTokens = false } = {}) {
   const pool = new CfnUserPool(stack, "UserPool", {
     userPoolName: resourceName(config, "cognito-login"),
     userPoolTags: { WorkPackage: "WP-009" },
@@ -40,10 +40,13 @@ export function addDevCognitoLogin(stack, config) {
     enableTokenRevocation: true,
     readAttributes: ["email", "email_verified"],
     writeAttributes: ["email"],
-    // Supplying only refresh avoids Cognito's default SRP and custom auth flows.
-    // WP-012 must remove this flow before turning on refresh-token rotation.
     explicitAuthFlows: ["ALLOW_REFRESH_TOKEN_AUTH"],
   });
+  if (rotateRefreshTokens) {
+    // Keep the empty list in the template. Omitting the property enables default direct flows.
+    client.addPropertyOverride("ExplicitAuthFlows", []);
+    client.addPropertyOverride("RefreshTokenRotation", { Feature: "ENABLED", RetryGracePeriodSeconds: 0 });
+  }
   const domain = new CfnUserPoolDomain(stack, "LoginDomain", {
     userPoolId: pool.ref,
     domain: resourceName(config, `auth-${config.accountId}`),

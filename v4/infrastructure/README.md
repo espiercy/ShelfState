@@ -1023,3 +1023,61 @@ M2. This proof-only closure leaves both roles permission-inert and authorizes no
 resource-bearing release, bootstrap, deployment, publication, DNS or other WP-007
 live action. Historical run `39291958886/1` is superseded as proof evidence; its
 exposed-log deletion remains a separately authorized incident-cleanup mutation.
+
+## WP-012 development integration
+
+The `wp012-integration` local initialization selector in `infrastructure/bin/app.mjs`
+synthesizes candidates for three existing development stacks in `710058944513`
+and `us-west-2`. Supply `shelfstateInitializationBindings` with the packaged
+Auth ZIP's `sha256` and `versionId`. `OfflinePreview` is a local version marker.
+The UPDATE request builder requires the separately published object version.
+The selector checks each candidate against the accepted template after restoring
+the expected changes. The foundation release selector retains its existing guard.
+
+| Stack | Expected change |
+|---|---|
+| `shelfstate-v4-dev-library-api` | Modify existing `AuthFunction` code and `AuthRole` inline policies. Add exact session, logout, global logout, refresh and reauthentication routes with five route-specific invoke permissions. API `k5w1uhxlp4`, its `$default` stage and integration `1v366jh` are reused. |
+| `shelfstate-v4-dev-cognito-login` | Update `AppClient` `36kg1h1ervlsrqp0pt6silfduu` in pool `us-west-2_CE9uHxYds` in place. Set an explicit empty direct-auth flow list and enable rotation with a zero-second reuse grace period. Verify the service retains the empty list and existing OAuth settings. |
+| `shelfstate-v4-dev-edge-delivery` | Update distribution `E12TCUGJF32BOD` with four exact uncached mutation path behaviors. CloudFront requires its seven-method set to forward POST. API Gateway accepts POST on those routes. The existing GET/HEAD API fallback, static behavior, origins, WAF, certificate and forwarding policy are preserved. |
+
+`oauthSessionRuntimeBoundary()` proposes a new default version on the existing
+AuthBoundary. `AuthSessionOperations` allows Get, Put and Delete for `SESSION#`
+keys on the exact session table, including partition-key-scoped transactional
+rotation. The other grant is standalone UpdateItem on `ACCOUNT#` keys on the
+exact identity table. DynamoDB's attribute condition covers `pk`, `itemType`,
+`userId`, `status` and `sessionVersion` because it includes attributes referenced
+by the condition expression. The handler writes only `sessionVersion`. IAM
+cannot distinguish the update target from those condition operands. The boundary
+also limits return values, denies missing or mismatched keys, retains existing
+provisioning restrictions, and preserves the accepted KMS and logging rules.
+
+One future development deployment requires explicit approval for the following
+sequence through the existing versioned ZIP, CloudFormation and caller-window
+mechanisms. `wp012-integration.mjs` provides the exact stack identities, template
+projection, UPDATE requests and policy calculations. Read-only preflight must
+verify those bindings, the existing physical resources, both CLOSED windows,
+the installed execution documents and the v4 boundary before opening a window.
+
+1. Publish one reviewed ZIP at `wp012/<sha256>.zip` in the existing versioned
+   west asset bucket. Pin the verified object version and the final API template.
+   Separately approve the exact successor boundary document and temporary
+   execution policy version on the existing managed policies. The temporary
+   API grant is limited to route creation on `k5w1uhxlp4` and stabilization or
+   rollback of generated route IDs. It denies deletion of the three pre-existing routes.
+2. Prepare one inline UPDATE change set per exact stack, with a separate west
+   prepare-only window for each template digest. Close the window after each
+   preparation. Review the actual service-held templates and changes. The
+   planned diff has no replacements or deletions. CloudFormation may evaluate
+   the two existing login and callback Lambda permissions through the unchanged
+   function ARN, as it did for WP-011. Stop on a replacement or an unreviewed
+   dependency change and obtain exact approval before proceeding.
+3. Authorize one execute-only window per reviewed full change-set ARN, in API,
+   Cognito, then edge order. Read back each terminal update before the next.
+   Close both caller windows, replace temporary route-creation and wildcard
+   grants with the five exact new route IDs, and verify the final policy state.
+   Finish with one separately authorized integrated development verification.
+
+The package adds no fixed recurring charge. The existing edge and API requests,
+Lambda duration, DynamoDB activity, Cognito users and asset storage remain
+usage-based costs. Development verification still needs live Cognito evidence
+for rotation without direct flows and for Managed Login reauthentication.

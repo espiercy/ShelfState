@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import {
   authTransactionKey,
+  generateOpaqueIdentifier,
   hashOpaqueIdentifier,
   isAuthTransactionValid,
   isSessionValid,
@@ -60,6 +61,40 @@ async function getStrong(execute, tableName, pk, parser) {
     TableName: tableName,
   });
   return result?.Item === undefined ? undefined : parser(result.Item);
+}
+
+async function replaceSession(execute, tableName, session, changes, now) {
+  const item = parseSession({ ...session, ...changes });
+  try {
+    await execute("PutItem", {
+      TableName: tableName,
+      Item: item,
+      ConditionExpression: "#user = :user AND #version = :version AND #created = :created"
+        + " AND #absolute = :absolute AND #idle = :oldIdle AND #idle > :now"
+        + (session.tokenRefresh ? " AND #refresh = :refresh" : " AND attribute_not_exists(#refresh)"),
+      ExpressionAttributeNames: {
+        "#user": "userId", "#version": "sessionVersion", "#created": "createdAt",
+        "#absolute": "absoluteExpiresAt", "#idle": "idleExpiresAt", "#refresh": "tokenRefresh",
+      },
+      ExpressionAttributeValues: {
+        ":user": session.userId, ":version": session.sessionVersion, ":created": session.createdAt,
+        ":absolute": session.absoluteExpiresAt, ":oldIdle": session.idleExpiresAt, ":now": now.toISOString(),
+        ...(session.tokenRefresh && { ":refresh": session.tokenRefresh }),
+      },
+    });
+    return item;
+  } catch (error) {
+    if (error?.name === "ConditionalCheckFailedException") return undefined;
+    throw error;
+  }
+}
+
+async function readSameSession(execute, tableName, session, now) {
+  const current = await getStrong(execute, tableName, session.pk, parseSession);
+  if (current?.pk !== session.pk || current.userId !== session.userId
+    || current.sessionVersion !== session.sessionVersion || current.createdAt !== session.createdAt
+    || current.absoluteExpiresAt !== session.absoluteExpiresAt || !isSessionValid(current, now)) return undefined;
+  return current;
 }
 
 export function createSessionAuthRepository({ execute, tableName }) {
@@ -173,6 +208,22 @@ export function createSessionAuthRepository({ execute, tableName }) {
       return item?.pk === pk && isSessionValid(item, now) ? item : undefined;
     },
 
+    async claimTokenRefresh({ session, now }) {
+      if (!isSessionValid(session, now) || session.tokenRefresh?.startsWith("PENDING#")) return undefined;
+      // An abandoned claim is never reused: Cognito might already have rotated its refresh token.
+      const tokenRefresh = "PENDING#" + hashOpaqueIdentifier(generateOpaqueIdentifier());
+      return replaceSession(execute, tableName, session, { tokenRefresh }, now);
+    },
+
+    async completeTokenRefresh({ session, serverTokenBundle, now }) {
+      if (!isSessionValid(session, now) || !session.tokenRefresh?.startsWith("PENDING#")) return false;
+      const changes = { serverTokenBundle, tokenRefresh: "COMPLETE#" + session.tokenRefresh.slice("PENDING#".length) };
+      if (await replaceSession(execute, tableName, session, changes, now)) return true;
+      const current = await readSameSession(execute, tableName, session, now);
+      return current?.tokenRefresh === session.tokenRefresh
+        && Boolean(await replaceSession(execute, tableName, current, changes, now));
+    },
+
     async recordSessionActivity({ session, now }) {
       if (!isSessionValid(session, now)) return false;
       const activity = now.toISOString();
@@ -180,33 +231,10 @@ export function createSessionAuthRepository({ execute, tableName }) {
       let current = session;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (nextIdle <= current.idleExpiresAt) return true;
-        try {
-          // Replace only the session version and idle state that were read. The
-          // existing session policy allows conditional PutItem for this family.
-          await execute("PutItem", {
-            TableName: tableName,
-            Item: { ...current, idleExpiresAt: nextIdle, lastActivityAt: activity },
-            ConditionExpression: "#user = :user AND #version = :version AND #created = :created"
-              + " AND #absolute = :absolute AND #idle = :oldIdle AND #idle > :now",
-            ExpressionAttributeNames: {
-              "#user": "userId", "#version": "sessionVersion", "#created": "createdAt",
-              "#absolute": "absoluteExpiresAt", "#idle": "idleExpiresAt",
-            },
-            ExpressionAttributeValues: {
-              ":user": current.userId, ":version": current.sessionVersion, ":created": current.createdAt,
-              ":absolute": current.absoluteExpiresAt, ":oldIdle": current.idleExpiresAt, ":now": activity,
-            },
-          });
-          return true;
-        } catch (error) {
-          if (error?.name !== "ConditionalCheckFailedException") throw error;
-          // A concurrent extension can win. A deletion, replacement, or expired
-          // session cannot be recreated by activity recording.
-          current = await getStrong(execute, tableName, session.pk, parseSession);
-          if (current?.pk !== session.pk || current.userId !== session.userId
-            || current.sessionVersion !== session.sessionVersion || current.createdAt !== session.createdAt
-            || current.absoluteExpiresAt !== session.absoluteExpiresAt || !isSessionValid(current, now)) return false;
-        }
+        if (await replaceSession(execute, tableName, current, { idleExpiresAt: nextIdle, lastActivityAt: activity }, now)) return true;
+        // Reread on an activity or credential write. Never recreate a revoked session.
+        current = await readSameSession(execute, tableName, session, now);
+        if (!current) return false;
       }
       return current.idleExpiresAt >= nextIdle;
     },

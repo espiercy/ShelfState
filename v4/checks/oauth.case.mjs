@@ -18,7 +18,7 @@ import {
 } from "../contracts/identity-session.mjs";
 import {
   APPLICATION_ORIGIN, AUTH_BINDING_COOKIE, CALLBACK_PATH, CSRF_COOKIE, CSRF_HEADER,
-  CURRENT_SESSION_PATH, GLOBAL_LOGOUT_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE,
+  CURRENT_SESSION_PATH, GLOBAL_LOGOUT_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE, SESSION_REFRESH_PATH,
 } from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
@@ -84,6 +84,7 @@ function createFixture({ resolveAccount = async () => ACCOUNT, memory = createMe
     jwks: [publicA],
     claims: {},
     calls: [],
+    refreshTokensUsed: [],
     account: ACCOUNT,
   };
 
@@ -102,6 +103,23 @@ function createFixture({ resolveAccount = async () => ACCOUNT, memory = createMe
     assert.equal(options.headers["Content-Type"], "application/x-www-form-urlencoded");
     assert.ok(options.signal instanceof AbortSignal);
     const body = options.body;
+    if (body.get("grant_type") === "refresh_token") {
+      assert.deepEqual([...body.keys()].sort(), ["client_id", "grant_type", "refresh_token"]);
+      assert.equal(body.get("client_id"), CONFIG.clientId);
+      const refreshToken = body.get("refresh_token");
+      state.refreshTokensUsed.push(refreshToken);
+      const override = await state.refreshResponse?.(refreshToken);
+      if (override) return override;
+
+      const issuedAt = Math.floor(state.now / 1000);
+      const sign = claims => new SignJWT({ iss: ISSUER, sub: SUBJECT, iat: issuedAt, exp: issuedAt + 3600, ...claims })
+        .setProtectedHeader({ alg: "RS256", kid: state.kid }).sign(state.signingKey);
+      state.refreshIdToken = await sign({ aud: CONFIG.clientId, token_use: "id", ...state.refreshIdClaims });
+      state.refreshAccessToken = await sign({ client_id: CONFIG.clientId, token_use: "access", ...state.refreshAccessClaims });
+      return Response.json({
+        id_token: state.refreshIdToken, access_token: state.refreshAccessToken, refresh_token: state.replacementRefreshToken,
+      });
+    }
     assert.deepEqual([...body.keys()].sort(), ["client_id", "code", "code_verifier", "grant_type", "redirect_uri"]);
     assert.equal(body.get("client_id"), CONFIG.clientId);
     assert.equal(body.get("grant_type"), "authorization_code");
@@ -143,10 +161,12 @@ function createFixture({ resolveAccount = async () => ACCOUNT, memory = createMe
     },
     tableName: "auth-table",
   });
+  const provider = createCognitoOAuth({ ...CONFIG, request, now });
   const handler = createOAuthHandlers({
     authTransactions,
     applicationSessions: createApplicationSessions({
       sessions: authTransactions,
+      provider,
       accounts: accounts ?? {
         async getAccount(userId) {
           assert.equal(userId, USER_ID);
@@ -156,7 +176,7 @@ function createFixture({ resolveAccount = async () => ACCOUNT, memory = createMe
       },
       now,
     }),
-    provider: createCognitoOAuth({ ...CONFIG, request, now }),
+    provider,
     resolveAccount,
     now,
   });
@@ -286,6 +306,10 @@ function logoutEvent(cookie, csrfToken, origin = APPLICATION_ORIGIN) {
 
 function globalLogoutEvent({ cookie, csrfToken }) {
   return { ...logoutEvent(cookie, csrfToken), rawPath: GLOBAL_LOGOUT_PATH };
+}
+
+function refreshEvent({ cookie, csrfToken }) {
+  return { ...logoutEvent(cookie, csrfToken), rawPath: SESSION_REFRESH_PATH };
 }
 
 async function createGlobalLogoutFixture({ beforeAccountWrite, sessionVersion = 0 } = {}) {
@@ -554,6 +578,171 @@ test("WP-012 global logout fails closed when the account version cannot be incre
   assert.equal(reply.cookies, undefined);
   assert.equal((await f.accounts.getAccount(USER_ID)).sessionVersion, Number.MAX_SAFE_INTEGER);
   assert.ok(!f.memory.calls.some(({ operation, input }) => operation === "UpdateItem" && input.TableName === IDENTITY_TABLE));
+});
+
+test("WP-012 refresh keeps or replaces the server-held refresh token and preserves the session limits", async () => {
+  const f = createFixture();
+  const login = await signInSession(f);
+  const key = "auth-table\u0000" + login.pk;
+  const refresh = refreshEvent(login);
+  f.state.now += 610_000;
+  const first = await f.handler({ ...refresh, body: '{"refresh_token":"client-provided"}' });
+  assert.equal(first.statusCode, 204);
+  assert.equal(first.body, "");
+  assert.equal(first.cookies, undefined);
+  assert.equal(first.headers["Cache-Control"], "no-store");
+  const firstSaved = f.memory.items.get(key);
+  assert.deepEqual(JSON.parse(firstSaved.serverTokenBundle), {
+    id_token: f.state.refreshIdToken, access_token: f.state.refreshAccessToken, refresh_token: "synthetic-refresh",
+  });
+
+  f.state.replacementRefreshToken = "synthetic-rotated-refresh";
+  assert.equal((await f.handler(refresh)).statusCode, 204);
+  const rotated = f.memory.items.get(key);
+  assert.equal(JSON.parse(rotated.serverTokenBundle).refresh_token, f.state.replacementRefreshToken);
+  f.state.replacementRefreshToken = "synthetic-next-refresh";
+  assert.equal((await f.handler(refresh)).statusCode, 204);
+  assert.deepEqual(f.state.refreshTokensUsed, ["synthetic-refresh", "synthetic-refresh", "synthetic-rotated-refresh"]);
+  const saved = f.memory.items.get(key);
+  for (const field of ["createdAt", "authenticatedAt", "absoluteExpiresAt", "idleExpiresAt", "cleanupAfterEpochSeconds",
+    "sessionVersion", "sessionIdHash", "cognitoSubjectHash", "csrfTokenHash"]) assert.equal(saved[field], login.item[field]);
+  assert.match(saved.tokenRefresh, /^COMPLETE#[a-f0-9]{64}$/);
+  assert.deepEqual(JSON.parse((await f.handler(event(CURRENT_SESSION_PATH, "", [login.cookie]))).body),
+    { userId: USER_ID, role: "USER" });
+});
+
+test("WP-012 refresh rejects unsafe or ineligible requests before contacting Cognito", async () => {
+  const f = createFixture();
+  const login = await signInSession(f);
+  const request = refreshEvent(login);
+  assert.equal((await f.handler({ ...request, requestContext: { http: { method: "GET" } } })).statusCode, 404);
+  assert.equal((await f.handler({ ...request, headers: { origin: APPLICATION_ORIGIN } })).statusCode, 403);
+  assert.equal((await f.handler({ ...request, headers: { ...request.headers, origin: "null" } })).statusCode, 403);
+  assert.equal((await f.handler({ ...request, cookies: [] })).statusCode, 401);
+  for (const account of [{ ...ACCOUNT, status: "DISABLED" }, { ...ACCOUNT, sessionVersion: 1 }]) {
+    f.state.account = account;
+    assert.equal((await f.handler(request)).statusCode, 401);
+  }
+  f.state.account = ACCOUNT;
+  f.state.now = CLOCK + 7 * DAY;
+  assert.equal((await f.handler(request)).statusCode, 401);
+  assert.equal(f.memory.items.get("auth-table\u0000" + login.pk).tokenRefresh, undefined);
+  assert.deepEqual(f.state.refreshTokensUsed, []);
+});
+
+test("WP-012 a definitively rejected Cognito refresh grant revokes just the affected session", async () => {
+  const f = createFixture();
+  const failed = await signInSession(f);
+  const other = await signInSession(f);
+  f.state.refreshResponse = token => Response.json({ error: "invalid_grant", error_description: token }, { status: 400 });
+  const reply = await f.handler(refreshEvent(failed));
+  assert.equal(reply.statusCode, 401);
+  assert.deepEqual(JSON.parse(reply.body), { code: "AUTH_REQUIRED", message: "Authentication required." });
+  assert.equal(reply.cookies, undefined);
+  assert.ok(!f.memory.items.has("auth-table\u0000" + failed.pk));
+  assert.equal((await f.handler(refreshEvent(failed))).statusCode, 401);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [other.cookie]))).statusCode, 200);
+  assert.deepEqual(f.state.refreshTokensUsed, ["synthetic-refresh"]);
+});
+
+test("WP-012 an uncertain refresh is redacted and cannot replay the same grant", async t => {
+  const f = createFixture();
+  const login = await signInSession(f);
+  const log = t.mock.method(console, "log", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  f.state.refreshResponse = token => { throw new Error([token, login.identifier, login.csrfToken, f.state.lastToken].join(" ")); };
+  const reply = await f.handler(refreshEvent(login));
+  assert.equal(reply.statusCode, 503);
+  assert.deepEqual(JSON.parse(reply.body), { code: "SESSION_UNAVAILABLE", message: "Session unavailable." });
+  assert.equal(reply.cookies, undefined);
+  assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
+  assert.match(f.memory.items.get("auth-table\u0000" + login.pk).tokenRefresh, /^PENDING#[a-f0-9]{64}$/);
+  assert.equal((await f.handler(refreshEvent(login))).statusCode, 409);
+  assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [login.cookie]))).statusCode, 200);
+  assert.deepEqual(f.state.refreshTokensUsed, ["synthetic-refresh"]);
+});
+
+test("WP-012 mismatched refreshed Cognito credentials never replace the stored bundle", async () => {
+  for (const override of [{ refreshIdClaims: { sub: "wrong-subject" } },
+    { refreshAccessClaims: { client_id: "wrong-client" } }, { replacementRefreshToken: "" }]) {
+    const f = createFixture();
+    const login = await signInSession(f);
+    Object.assign(f.state, override);
+    assert.equal((await f.handler(refreshEvent(login))).statusCode, 503);
+    const stored = f.memory.items.get("auth-table\u0000" + login.pk);
+    assert.equal(stored.serverTokenBundle, login.item.serverTokenBundle);
+    assert.match(stored.tokenRefresh, /^PENDING#/);
+  }
+});
+
+test("WP-012 concurrent refresh and idle activity preserve a single replacement token", async () => {
+  const f = createFixture();
+  const login = await signInSession(f);
+  const refresh = refreshEvent(login);
+  const upstreamReached = Promise.withResolvers();
+  const finishUpstream = Promise.withResolvers();
+  f.state.refreshResponse = async () => {
+    upstreamReached.resolve();
+    await finishUpstream.promise;
+  };
+  f.state.replacementRefreshToken = "synthetic-rotated-once";
+  const first = f.handler(refresh);
+  await upstreamReached.promise;
+  try {
+    assert.equal((await f.handler(refresh)).statusCode, 409);
+    f.state.beforeSessionOperation = async (operation, input) => {
+      if (operation !== "PutItem" || !input.Item?.tokenRefresh?.startsWith("COMPLETE#")) return;
+      f.state.beforeSessionOperation = undefined;
+      f.state.now += 1000;
+      assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [login.cookie]))).statusCode, 200);
+    };
+  } finally {
+    finishUpstream.resolve();
+  }
+  assert.equal((await first).statusCode, 204);
+  const saved = f.memory.items.get("auth-table\u0000" + login.pk);
+  assert.equal(saved.lastActivityAt, timestamp(1000));
+  assert.equal(JSON.parse(saved.serverTokenBundle).refresh_token, "synthetic-rotated-once");
+  assert.deepEqual(f.state.refreshTokensUsed, ["synthetic-refresh"]);
+});
+
+test("WP-012 refresh cannot restore a session revoked or expired during the upstream exchange", async () => {
+  for (const end of ["logout", "global-logout", "expiry"]) {
+    const f = await createGlobalLogoutFixture();
+    const login = await signInSession(f);
+    const key = "auth-table\u0000" + login.pk;
+    f.state.refreshResponse = async () => {
+      if (end === "expiry") {
+        f.state.now = CLOCK + 7 * DAY;
+      } else {
+        const request = end === "logout" ? logoutEvent(login.cookie, login.csrfToken) : globalLogoutEvent(login);
+        assert.equal((await f.handler(request)).statusCode, 204);
+      }
+    };
+    assert.equal((await f.handler(refreshEvent(login))).statusCode, 401);
+    if (end === "logout") assert.ok(!f.memory.items.has(key));
+    else assert.equal(f.memory.items.get(key).serverTokenBundle, login.item.serverTokenBundle);
+    assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [login.cookie]))).statusCode, 401);
+  }
+});
+
+test("WP-012 logout between the refresh check and write cannot restore authorization", async () => {
+  for (const global of [false, true]) {
+    const f = await createGlobalLogoutFixture();
+    const login = await signInSession(f);
+    f.state.beforeSessionOperation = async (operation, input) => {
+      if (operation !== "PutItem" || !input.Item?.tokenRefresh?.startsWith("COMPLETE#")) return;
+      f.state.beforeSessionOperation = undefined;
+      const revoke = global ? globalLogoutEvent(login) : logoutEvent(login.cookie, login.csrfToken);
+      assert.equal((await f.handler(revoke)).statusCode, 204);
+    };
+    assert.equal((await f.handler(refreshEvent(login))).statusCode, 401);
+    const stored = f.memory.items.get("auth-table\u0000" + login.pk);
+    assert.equal(stored?.sessionVersion, global ? 0 : undefined);
+    assert.equal((await f.accounts.getAccount(USER_ID)).sessionVersion, global ? 1 : 0);
+    assert.equal((await f.handler(event(CURRENT_SESSION_PATH, "", [login.cookie]))).statusCode, 401);
+  }
 });
 
 test("WP-012 does not issue a session after account resolution crosses the OAuth deadline", async () => {
@@ -834,7 +1023,7 @@ test("terminal response handling doesn't log or serialize provider and persisten
   assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
 });
 
-test("the Lambda routes verified OAuth through provisioning, session authorization and both protected logouts", async (t) => {
+test("the Lambda routes verified OAuth through provisioning, session authorization, refresh and both protected logouts", async (t) => {
   const f = createFixture();
   const fixedNow = Math.floor(Date.now() / 1000);
   f.state.claims = { iat: fixedNow, exp: fixedNow + 300 };
@@ -901,6 +1090,9 @@ test("the Lambda routes verified OAuth through provisioning, session authorizati
     assert.ok(f.memory.calls.filter(({ operation }) => operation === "GetItem").every(({ input }) => input.ConsistentRead));
     const csrfCookie = finished.cookies[2].split(";")[0];
     const csrfToken = csrfCookie.slice(CSRF_COOKIE.length + 1);
+    f.state.now = Date.now();
+    assert.equal((await lambdaHandler(refreshEvent({ cookie, csrfToken }))).statusCode, 204);
+    assert.deepEqual(f.state.refreshTokensUsed, ["synthetic-refresh"]);
     assert.equal((await lambdaHandler(logoutEvent(cookie, csrfToken))).statusCode, 204);
     const revoke = f.memory.calls.at(-1);
     assert.equal(revoke.operation, "DeleteItem");
@@ -1128,10 +1320,10 @@ test("WP-011 recovers the committed account after a transaction conflict and a l
   assert.equal(f.count("IdentityMap"), 1);
 });
 
-test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF and Origin for both logouts", async () => {
+test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF and Origin for session mutations", async () => {
   const raw = await readFile(new URL("../contracts/oauth.openapi.json", import.meta.url), "utf8");
   const spec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGOUT_PATH, GLOBAL_LOGOUT_PATH]);
+  assert.deepEqual(Object.keys(spec.paths), [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH, LOGOUT_PATH, GLOBAL_LOGOUT_PATH, SESSION_REFRESH_PATH]);
   for (const path of [LOGIN_PATH, CALLBACK_PATH, CURRENT_SESSION_PATH]) assert.deepEqual(Object.keys(spec.paths[path]), ["get"]);
   const current = spec.paths[CURRENT_SESSION_PATH].get;
   assert.deepEqual(current.security, [{ applicationSession: [] }]);
@@ -1151,6 +1343,12 @@ test("the OpenAPI fragment preserves the GET routes and requires cookie, CSRF an
   assert.deepEqual(globalLogout.security, logout.security);
   assert.deepEqual(globalLogout.parameters, [{ $ref: "#/paths/~1api~1v1~1auth~1logout/post/parameters/0" }]);
   assert.deepEqual(Object.keys(globalLogout.responses), ["204", "401", "403", "503"]);
+  assert.deepEqual(Object.keys(spec.paths[SESSION_REFRESH_PATH]), ["post"]);
+  const refresh = spec.paths[SESSION_REFRESH_PATH].post;
+  assert.deepEqual(refresh.security, logout.security);
+  assert.deepEqual(refresh.parameters, globalLogout.parameters);
+  assert.deepEqual(Object.keys(refresh.responses), ["204", "401", "403", "409", "503"]);
+  assert.equal(refresh.responses["204"].content, undefined);
   assert.equal(spec.paths[LOGIN_PATH].get.parameters[0].schema.enum[0], "/");
   assert.ok(!/id_token|access_token|refresh_token|externalIdentity|pkceVerifier/.test(raw));
 });

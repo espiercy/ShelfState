@@ -24,7 +24,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Repository slices cover application sessions, `GET /api/v1/auth/session`, and CSRF-protected `POST /api/v1/auth/logout` and `POST /api/v1/auth/logout-all`. |
+| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Repository slices cover application sessions, current and global logout, and server-side Cognito refresh. |
 | Repository baseline | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. |
 | Development AWS | WP-011 reached `UPDATE_COMPLETE` after one change-set execution with auth runtime boundary v4. The deployed Lambda smoke check and development HTTPS health check passed. |
 
@@ -39,6 +39,15 @@ Detailed package rules remain in
   account's `sessionVersion`. Older sessions are rejected by subsequent authorization checks,
   even while their records remain. A concurrent callback can finish with the older version, which
   authorization rejects. A fresh sign-in reads the current version.
+- `POST /api/v1/auth/session/refresh` uses the same request protections and refreshes Cognito
+  credentials through the OAuth token endpoint. A conditional session claim guards the exchange.
+  A returned replacement refresh token supersedes the prior one. Refresh preserves the idle and
+  absolute lifetimes. An explicit `invalid_grant` revokes that session. An interrupted or uncertain
+  exchange leaves the refresh claim in place, so another request cannot reuse the same token.
+  A new sign-in establishes a new session.
+- The [WP-009 client baseline](V4_WP009_COGNITO_LOGIN.md) allows `ALLOW_REFRESH_TOKEN_AUTH` and
+  uses a 30-day refresh token with rotation disabled. Enabling rotation and verifying it in
+  development remain separately authorized work.
 - A separately authorized deployment needs API routes and invoke permissions, scoped runtime
   access to the existing `SESSION#` family and the account version update, and CloudFront
   `/api/*` POST support. The current edge configuration allows GET and HEAD on that path.

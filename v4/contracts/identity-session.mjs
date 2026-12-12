@@ -317,7 +317,7 @@ export function parseSession(item) {
     "sessionIdHash",
     "sessionVersion",
     "userId",
-  ], ["lastActivityAt"]);
+  ], ["lastActivityAt", "tokenRefresh"]);
   assertContractHeader(item, ITEM_TYPES.SESSION, "SESSION#");
   const created = new Date(assertIsoTimestamp(item.createdAt, "createdAt")).getTime();
   const authenticated = new Date(assertIsoTimestamp(item.authenticatedAt, "authenticatedAt")).getTime();
@@ -335,6 +335,8 @@ export function parseSession(item) {
   if (item.pk !== `SESSION#${item.sessionIdHash}`) fail("Session key does not match sessionIdHash.");
   assertUserId(item.userId);
   assertString(item.serverTokenBundle, "serverTokenBundle", 1, 16384);
+  if (Object.hasOwn(item, "tokenRefresh") && (typeof item.tokenRefresh !== "string"
+    || !/^(?:PENDING|COMPLETE)#[a-f0-9]{64}$/.test(item.tokenRefresh))) fail("Invalid session token refresh state.");
   assertNonNegativeInteger(item.sessionVersion, "sessionVersion");
   assertNonNegativeInteger(item.cleanupAfterEpochSeconds, "cleanupAfterEpochSeconds");
   if (item.cleanupAfterEpochSeconds !== Math.ceil(absolute / 1000)) {

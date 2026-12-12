@@ -14,6 +14,7 @@ import {
   LOGOUT_PATH,
   OPAQUE_BROWSER_VALUE,
   SESSION_COOKIE,
+  SESSION_REFRESH_PATH,
 } from "../../contracts/oauth.mjs";
 import { createAuthTransaction, generateOpaqueIdentifier, SESSION_ABSOLUTE_MILLISECONDS } from "../../contracts/identity-session.mjs";
 
@@ -87,9 +88,9 @@ function requestForbidden() {
   return response(403, { json: { code: "REQUEST_FORBIDDEN", message: "Request forbidden." } });
 }
 
-function isLogoutRequest(event) {
+function isSessionMutationRequest(event) {
   return event?.version === "2.0" && event.requestContext?.http?.method === "POST"
-    && (event.rawPath === LOGOUT_PATH || event.rawPath === GLOBAL_LOGOUT_PATH);
+    && (event.rawPath === LOGOUT_PATH || event.rawPath === GLOBAL_LOGOUT_PATH || event.rawPath === SESSION_REFRESH_PATH);
 }
 
 export function createOAuthHandlers({ authTransactions, applicationSessions, provider, resolveAccount, now = () => new Date() }) {
@@ -181,18 +182,21 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
     return authRequired();
   }
 
-  async function logout(event) {
+  async function mutateSession(event) {
     if (event.headers?.origin !== APPLICATION_ORIGIN) return requestForbidden();
     const sessionIdentifier = readOpaqueCookie(event.cookies, SESSION_COOKIE);
     if (!sessionIdentifier) return authRequired();
 
     try {
-      const outcome = await applicationSessions.logout({
-        sessionIdentifier,
-        csrfToken: event.headers[CSRF_HEADER],
-        allSessions: event.rawPath === GLOBAL_LOGOUT_PATH,
-      });
+      const credentials = { sessionIdentifier, csrfToken: event.headers[CSRF_HEADER] };
+      const outcome = event.rawPath === SESSION_REFRESH_PATH
+        ? await applicationSessions.refresh(credentials)
+        : await applicationSessions.logout({ ...credentials, allSessions: event.rawPath === GLOBAL_LOGOUT_PATH });
       if (outcome === "forbidden") return requestForbidden();
+      if (outcome === "refreshed") return response(204);
+      if (outcome === "refresh-conflict") {
+        return response(409, { json: { code: "REFRESH_CONFLICT", message: "Refresh could not proceed." } });
+      }
       if (outcome !== "revoked") return authRequired();
       return response(204, { cookies: [hostCookie(SESSION_COOKIE, "", 0), hostCookie(CSRF_COOKIE, "", 0)] });
     } catch {
@@ -201,7 +205,7 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
   }
 
   async function handler(event) {
-    if (isLogoutRequest(event)) return logout(event);
+    if (isSessionMutationRequest(event)) return mutateSession(event);
     if (event?.version === "2.0" && event.requestContext?.http?.method === "GET") {
       if (event.rawPath === LOGIN_PATH) return begin(event.rawQueryString);
       if (event.rawPath === CALLBACK_PATH) {
@@ -238,7 +242,7 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
 }
 
 export function oauthUnavailable(event) {
-  if (isLogoutRequest(event)
+  if (isSessionMutationRequest(event)
     || (event?.version === "2.0" && event.rawPath === CURRENT_SESSION_PATH && event.requestContext?.http?.method === "GET")) {
     return sessionUnavailable();
   }

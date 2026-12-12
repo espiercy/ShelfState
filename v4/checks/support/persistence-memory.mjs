@@ -35,7 +35,8 @@ export function createMemoryPort() {
       if (values?.[":oldIdle"]) {
         if (!item || item.userId !== values[":user"] || item.sessionVersion !== values[":version"]
           || item.createdAt !== values[":created"] || item.absoluteExpiresAt !== values[":absolute"]
-          || item.idleExpiresAt !== values[":oldIdle"] || item.idleExpiresAt <= values[":now"]) throw conditionalFailure();
+          || item.idleExpiresAt !== values[":oldIdle"] || item.idleExpiresAt <= values[":now"]
+          || item.tokenRefresh !== values[":refresh"]) throw conditionalFailure();
       } else if (item) {
         throw conditionalFailure();
       }

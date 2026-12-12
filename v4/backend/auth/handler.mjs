@@ -31,7 +31,7 @@ export async function handler(event) {
       const accounts = createIdentityAccountRepository({ execute, tableName: identityAccountTable });
       runtime = createOAuthHandlers({
         authTransactions,
-        applicationSessions: createApplicationSessions({ sessions: authTransactions, accounts }),
+        applicationSessions: createApplicationSessions({ sessions: authTransactions, accounts, provider }),
         provider,
         resolveAccount: createAccountProvisioner({ repository: accounts, issuer: provider.issuer }),
       });

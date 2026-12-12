@@ -435,6 +435,45 @@
           "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
         }
       }
+    },
+    "/api/v1/auth/session/refresh": {
+      "post": {
+        "operationId": "refreshDevelopmentSessionCredentials",
+        "summary": "Refresh the current session's server-held Cognito credentials",
+        "description": "Send no request body. Refreshed credentials stay on the server. The application session's expiry and cookies stay the same. If an interrupted attempt cannot complete, sign in again.",
+        "security": [{ "applicationSession": [], "sessionCsrf": [] }],
+        "parameters": [{ "$ref": "#/paths/~1api~1v1~1auth~1logout/post/parameters/0" }],
+        "responses": {
+          "204": {
+            "description": "Server-held credentials refreshed",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            }
+          },
+          "401": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/401" },
+          "403": { "$ref": "#/paths/~1api~1v1~1auth~1logout/post/responses/403" },
+          "409": {
+            "description": "Concurrent activity or a prior refresh attempt prevented refresh",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": { "const": "REFRESH_CONFLICT" },
+                    "message": { "const": "Refresh could not proceed." }
+                  }
+                }
+              }
+            }
+          },
+          "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
+        }
+      }
     }
   },
   "components": {

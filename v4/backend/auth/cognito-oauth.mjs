@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import { DEV_COGNITO_LOGIN } from "../../contracts/cognito-login.mjs";
-import { hashOpaqueIdentifier } from "../../contracts/identity-session.mjs";
+import { hashIdentitySubject, hashOpaqueIdentifier } from "../../contracts/identity-session.mjs";
 
 const MAX_TOKEN_RESPONSE_BYTES = 32 * 1024;
 const CLOCK_SKEW_SECONDS = 5;
@@ -11,8 +11,8 @@ export function isValidatedExternalIdentity(identity) {
   return validatedIdentities.has(identity);
 }
 
-async function readTokenResponse(response) {
-  if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+async function readTokenJson(response) {
+  if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     await response.body?.cancel();
     throw new Error("Cognito token exchange rejected.");
   }
@@ -33,7 +33,15 @@ async function readTokenResponse(response) {
   } finally {
     body.releaseLock();
   }
-  const value = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+  return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+}
+
+async function readTokenResponse(response) {
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("Cognito token exchange rejected.");
+  }
+  const value = await readTokenJson(response);
   if (typeof value?.id_token !== "string" || value.id_token.length === 0) {
     throw new Error("Cognito ID token missing.");
   }
@@ -62,6 +70,32 @@ export function createCognitoOAuth({
     [customFetch]: request,
   });
 
+  function requestTokens(parameters) {
+    return request(new URL("/oauth2/token", domain).href, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...parameters, client_id: clientId }),
+    });
+  }
+
+  async function verifyRefreshedToken(token, tokenUse, cognitoSubjectHash, startedAt) {
+    const { payload } = await jwtVerify(token, keys, {
+      algorithms: ["RS256"], issuer, currentDate: now(),
+      ...(tokenUse === "id" && { audience: clientId }),
+      requiredClaims: ["iat", "exp", "sub", "token_use"],
+    });
+    if (payload.token_use !== tokenUse || (tokenUse === "id" ? payload.aud : payload.client_id) !== clientId
+      || !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp)
+      || payload.iat < startedAt - CLOCK_SKEW_SECONDS || payload.iat > Math.floor(now().getTime() / 1000) + CLOCK_SKEW_SECONDS
+      || payload.exp <= payload.iat || payload.exp <= Math.floor(now().getTime() / 1000)
+      || typeof payload.sub !== "string" || !/^[\x21-\x7e]{1,128}$/.test(payload.sub)
+      || hashIdentitySubject(payload.sub) !== cognitoSubjectHash) {
+      throw new Error("Cognito refreshed credentials do not match the session.");
+    }
+  }
+
   return Object.freeze({
     issuer,
     serverTokenBundle(identity) {
@@ -88,18 +122,11 @@ export function createCognitoOAuth({
     },
 
     async exchangeAndValidate({ code, transaction }) {
-      const response = await request(new URL("/oauth2/token", domain).href, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          client_id: clientId,
-          redirect_uri: DEV_COGNITO_LOGIN.callbackUrl,
-          code,
-          code_verifier: transaction.pkceVerifier,
-        }),
+      const response = await requestTokens({
+        grant_type: "authorization_code",
+        redirect_uri: DEV_COGNITO_LOGIN.callbackUrl,
+        code,
+        code_verifier: transaction.pkceVerifier,
       });
       const tokens = await readTokenResponse(response);
       const checkedAt = now();
@@ -134,6 +161,28 @@ export function createCognitoOAuth({
       });
       validatedIdentities.set(identity, tokens);
       return identity;
+    },
+
+    async refreshSessionTokens({ serverTokenBundle, cognitoSubjectHash }) {
+      const previous = JSON.parse(serverTokenBundle);
+      if (typeof previous?.refresh_token !== "string" || !previous.refresh_token.length) {
+        throw new Error("Cognito refresh credentials unavailable.");
+      }
+      const startedAt = Math.floor(now().getTime() / 1000);
+      const response = await requestTokens({ grant_type: "refresh_token", refresh_token: previous.refresh_token });
+      if (response.status === 400) {
+        const failure = await readTokenJson(response);
+        if (failure?.error === "invalid_grant") return undefined;
+        throw new Error("Cognito refresh unavailable.");
+      }
+      const tokens = await readTokenResponse(response);
+      if (tokens.refresh_token === undefined) tokens.refresh_token = previous.refresh_token;
+      if (Object.values(tokens).some(token => typeof token !== "string" || !token.length)) {
+        throw new Error("Cognito refreshed credentials unavailable.");
+      }
+      await verifyRefreshedToken(tokens.id_token, "id", cognitoSubjectHash, startedAt);
+      await verifyRefreshedToken(tokens.access_token, "access", cognitoSubjectHash, startedAt);
+      return JSON.stringify(tokens);
     },
   });
 }

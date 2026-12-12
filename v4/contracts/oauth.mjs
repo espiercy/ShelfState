@@ -5,6 +5,7 @@ export const CALLBACK_PATH = new URL(DEV_COGNITO_LOGIN.callbackUrl).pathname;
 export const APPLICATION_ORIGIN = new URL(DEV_COGNITO_LOGIN.callbackUrl).origin;
 export const CURRENT_SESSION_PATH = "/api/v1/auth/session";
 export const SESSION_REFRESH_PATH = "/api/v1/auth/session/refresh";
+export const REAUTHENTICATE_PATH = "/api/v1/auth/reauthenticate";
 export const LOGOUT_PATH = "/api/v1/auth/logout";
 export const GLOBAL_LOGOUT_PATH = "/api/v1/auth/logout-all";
 export const LOGIN_RETURN_PATHS = Object.freeze(["/"]);

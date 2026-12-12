@@ -151,7 +151,7 @@
       "get": {
         "operationId": "completeDevelopmentOAuthCallback",
         "summary": "Complete the bound OAuth transaction",
-        "description": "Cognito supplies a code or an error. The valid identity result stays inside the backend.",
+        "description": "Cognito supplies a code or an error. The valid identity result stays inside the backend. Reauthentication uses this same callback and requires the initiating application session cookie.",
         "parameters": [
           {
             "name": "state",
@@ -183,7 +183,7 @@
         ],
         "responses": {
           "303": {
-            "description": "Cognito identity validated and application session issued",
+            "description": "Cognito identity validated and application session issued or rotated",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -471,6 +471,37 @@
               }
             }
           },
+          "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
+        }
+      }
+    },
+    "/api/v1/auth/reauthenticate": {
+      "post": {
+        "operationId": "beginDevelopmentReauthentication",
+        "summary": "Start a fresh authentication attempt for the current session",
+        "description": "Send no request body. Navigate the browser to the returned Cognito authorization URL. The callback validates the same account and rotates the application session and CSRF cookies.",
+        "security": [{ "applicationSession": [], "sessionCsrf": [] }],
+        "parameters": [{ "$ref": "#/paths/~1api~1v1~1auth~1logout/post/parameters/0" }],
+        "responses": {
+          "200": {
+            "description": "Browser-bound reauthentication transaction created",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "Set-Cookie": { "$ref": "#/paths/~1api~1v1~1auth~1login/get/responses/303/headers/Set-Cookie" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["authorizationUrl"],
+                  "additionalProperties": false,
+                  "properties": { "authorizationUrl": { "type": "string", "format": "uri" } }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/401" },
+          "403": { "$ref": "#/paths/~1api~1v1~1auth~1logout/post/responses/403" },
           "503": { "$ref": "#/paths/~1api~1v1~1auth~1session/get/responses/503" }
         }
       }

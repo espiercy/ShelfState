@@ -1,9 +1,10 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   authTransactionKey,
   generateOpaqueIdentifier,
   hashOpaqueIdentifier,
   isAuthTransactionValid,
+  isSessionFresh,
   isSessionValid,
   parseAuthTransaction,
   parseSession,
@@ -164,6 +165,50 @@ export function createSessionAuthRepository({ execute, tableName }) {
 
     async createSession(item) {
       return createOnce(execute, tableName, parseSession(item));
+    },
+
+    async rotateSession({ session, replacement, now }) {
+      const rotated = parseSession(replacement);
+      if (!isSessionValid(session, now) || !isSessionFresh(rotated, now) || rotated.pk === session.pk
+        || rotated.userId !== session.userId || rotated.sessionVersion !== session.sessionVersion
+        || rotated.createdAt !== session.createdAt || rotated.cognitoSubjectHash !== session.cognitoSubjectHash
+        || rotated.absoluteExpiresAt !== session.absoluteExpiresAt || rotated.idleExpiresAt !== session.idleExpiresAt) return false;
+
+      try {
+        await execute("TransactWriteItems", {
+          ClientRequestToken: randomUUID(),
+          TransactItems: [
+            { Delete: {
+              TableName: tableName,
+              Key: { pk: session.pk },
+              ConditionExpression: "#user = :user AND #version = :version AND #created = :created"
+                + " AND #csrf = :csrf AND #subject = :subject AND #absolute = :absolute AND #idle >= :idle",
+              ExpressionAttributeNames: {
+                "#user": "userId", "#version": "sessionVersion", "#created": "createdAt", "#csrf": "csrfTokenHash",
+                "#subject": "cognitoSubjectHash", "#absolute": "absoluteExpiresAt", "#idle": "idleExpiresAt",
+              },
+              ExpressionAttributeValues: {
+                ":user": session.userId, ":version": session.sessionVersion, ":created": session.createdAt,
+                ":csrf": session.csrfTokenHash, ":subject": session.cognitoSubjectHash,
+                ":absolute": session.absoluteExpiresAt, ":idle": session.idleExpiresAt,
+              },
+            } },
+            { Put: {
+              TableName: tableName,
+              Item: rotated,
+              ConditionExpression: "attribute_not_exists(#pk)",
+              ExpressionAttributeNames: { "#pk": "pk" },
+            } },
+          ],
+        });
+        return true;
+      } catch (error) {
+        if (error?.name === "TransactionCanceledException" && (!error.CancellationReasons?.length
+          || error.CancellationReasons.every(({ Code }) => ["None", "ConditionalCheckFailed", "TransactionConflict"].includes(Code)))) {
+          return false;
+        }
+        throw error;
+      }
     },
 
     async deleteSession({ session, now }) {

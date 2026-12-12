@@ -9,6 +9,24 @@ export function createMemoryPort() {
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
     if (operation === "TransactWriteItems") {
+      const [first, second] = input.TransactItems;
+      if (first.Delete) {
+        const remove = first.Delete;
+        const insert = second.Put;
+        const key = compoundKey(remove.TableName, remove.Key.pk);
+        const nextKey = compoundKey(insert.TableName, insert.Item.pk);
+        const item = items.get(key);
+        const values = remove.ExpressionAttributeValues;
+        if (!item || items.has(nextKey) || item.userId !== values[":user"] || item.sessionVersion !== values[":version"]
+          || item.createdAt !== values[":created"] || item.csrfTokenHash !== values[":csrf"]
+          || item.cognitoSubjectHash !== values[":subject"] || item.absoluteExpiresAt !== values[":absolute"]
+          || item.idleExpiresAt < values[":idle"]) {
+          throw Object.assign(new Error("transaction condition failed"), { name: "TransactionCanceledException" });
+        }
+        items.delete(key);
+        items.set(nextKey, structuredClone(insert.Item));
+        return {};
+      }
       const [{ Put: account }, { Put: mapping }, { Update: consume }] = input.TransactItems;
       const accountKey = compoundKey(account.TableName, account.Item.pk);
       const mappingKey = compoundKey(mapping.TableName, mapping.Item.pk);

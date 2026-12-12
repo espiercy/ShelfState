@@ -1,9 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import {
   createSession,
+  FRESH_AUTH_MILLISECONDS,
   generateOpaqueIdentifier,
+  hashIdentitySubject,
   hashOpaqueIdentifier,
+  isSessionFresh,
   isSessionValid,
+  parseSession,
   SESSION_ABSOLUTE_MILLISECONDS,
   SESSION_IDLE_MILLISECONDS,
 } from "../../contracts/identity-session.mjs";
@@ -34,6 +38,11 @@ export function createApplicationSessions({ sessions, accounts, provider, now = 
     const authenticated = await authenticate(sessionIdentifier);
     if (authenticated?.session.tokenRefresh === tokenRefresh) return authenticated.session;
     return undefined;
+  }
+
+  async function getReauthenticationSession(sessionIdentifier, reauthSessionHash) {
+    if (!sessionIdentifier || hashOpaqueIdentifier(sessionIdentifier) !== reauthSessionHash) return undefined;
+    return (await authenticate(sessionIdentifier))?.session;
   }
 
   return Object.freeze({
@@ -67,6 +76,49 @@ export function createApplicationSessions({ sessions, accounts, provider, now = 
       if (!await sessions.recordSessionActivity({ session, now: checkedAt })
         || now().getTime() >= Date.parse(session.absoluteExpiresAt)) return undefined;
       return { userId: account.userId, role: account.role };
+    },
+
+    authenticateMutation,
+    getReauthenticationSession,
+
+    async requireFreshMutation(credentials) {
+      const { session, account, failure } = await authenticateMutation(credentials);
+      if (failure) return { failure };
+      if (!isSessionFresh(session, now())) return { failure: "fresh-auth-required" };
+      return { principal: { userId: account.userId, role: account.role, sessionVersion: account.sessionVersion } };
+    },
+
+    async reauthenticate({ sessionIdentifier, transaction, externalIdentity }) {
+      const session = await getReauthenticationSession(sessionIdentifier, transaction.reauthSessionHash);
+      const authenticatedAt = provider.freshAuthenticationTime(externalIdentity);
+      if (!session || !authenticatedAt || hashIdentitySubject(externalIdentity.subject) !== session.cognitoSubjectHash) return undefined;
+
+      const mapping = await accounts.getIdentityMap(externalIdentity.subject);
+      const checkedAt = now();
+      const freshUntil = Math.min(Date.parse(authenticatedAt) + FRESH_AUTH_MILLISECONDS,
+        Date.parse(session.idleExpiresAt), Date.parse(session.absoluteExpiresAt));
+      if (mapping?.status !== "ACTIVE" || mapping.issuer !== externalIdentity.issuer || mapping.userId !== session.userId
+        || checkedAt.getTime() >= Date.parse(transaction.expiresAt) || checkedAt.getTime() >= freshUntil) return undefined;
+
+      const nextIdentifier = generateOpaqueIdentifier();
+      const csrfToken = generateOpaqueIdentifier();
+      const sessionIdHash = hashOpaqueIdentifier(nextIdentifier);
+      const { tokenRefresh, ...previous } = session;
+      const replacement = parseSession({
+        ...previous,
+        pk: `SESSION#${sessionIdHash}`,
+        sessionIdHash,
+        csrfTokenHash: hashOpaqueIdentifier(csrfToken),
+        serverTokenBundle: provider.serverTokenBundle(externalIdentity),
+        freshAuthenticatedAt: authenticatedAt,
+        freshAuthExpiresAt: new Date(freshUntil).toISOString(),
+      });
+      if (!await sessions.rotateSession({ session, replacement, now: checkedAt })) return undefined;
+      // A concurrent global logout can advance the Account while the session
+      // transaction commits. The replacement keeps the original version.
+      const current = await authenticate(nextIdentifier);
+      if (!current || !isSessionFresh(current.session, now()) || now().getTime() >= Date.parse(transaction.expiresAt)) return undefined;
+      return { sessionIdentifier: nextIdentifier, csrfToken, absoluteExpiresAt: replacement.absoluteExpiresAt };
     },
 
     async logout({ sessionIdentifier, csrfToken, allSessions = false }) {

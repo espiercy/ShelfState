@@ -99,14 +99,18 @@ export function createCognitoOAuth({
   return Object.freeze({
     issuer,
     serverTokenBundle(identity) {
-      const tokens = validatedIdentities.get(identity);
+      const tokens = validatedIdentities.get(identity)?.tokens;
       if (!tokens || Object.values(tokens).some(token => typeof token !== "string" || !token.length)) {
         throw new Error("Cognito session tokens unavailable.");
       }
       return JSON.stringify(tokens);
     },
 
-    authorizationUrl({ state, codeChallenge, nonce }) {
+    freshAuthenticationTime(identity) {
+      return validatedIdentities.get(identity)?.freshAuthenticatedAt;
+    },
+
+    authorizationUrl({ state, codeChallenge, nonce, reauthenticate = false }) {
       const url = new URL("/oauth2/authorize", domain);
       url.search = new URLSearchParams({
         client_id: clientId,
@@ -117,6 +121,7 @@ export function createCognitoOAuth({
         code_challenge: codeChallenge,
         state,
         nonce,
+        ...(reauthenticate && { prompt: "login" }),
       });
       return url.href;
     },
@@ -130,13 +135,14 @@ export function createCognitoOAuth({
       });
       const tokens = await readTokenResponse(response);
       const checkedAt = now();
+      const reauthenticate = Boolean(transaction.reauthSessionHash);
 
       const { payload } = await jwtVerify(tokens.id_token, keys, {
         algorithms: ["RS256"],
         issuer,
         audience: clientId,
         currentDate: checkedAt,
-        requiredClaims: ["iat", "exp", "sub", "nonce", "token_use"],
+        requiredClaims: ["iat", "exp", "sub", "nonce", "token_use", ...(reauthenticate ? ["auth_time"] : [])],
       });
 
       const checkedAtSeconds = Math.floor(checkedAt.getTime() / 1000);
@@ -153,13 +159,23 @@ export function createCognitoOAuth({
         throw new Error("Cognito ID token does not match the login transaction.");
       }
 
+      if (reauthenticate && (!Number.isSafeInteger(payload.auth_time)
+        // Cognito timestamps use whole seconds. The creation second cannot
+        // establish whether authentication occurred before or after initiation.
+        || payload.auth_time <= startedAtSeconds || payload.auth_time > payload.iat
+        || payload.auth_time > Math.floor(now().getTime() / 1000))) {
+        throw new Error("Cognito did not establish fresh authentication.");
+      }
       const identity = Object.freeze({
         issuer,
         subject: payload.sub,
         email: payload.email,
         emailVerified: payload.email_verified === true,
       });
-      validatedIdentities.set(identity, tokens);
+      validatedIdentities.set(identity, {
+        tokens,
+        ...(reauthenticate && { freshAuthenticatedAt: new Date(payload.auth_time * 1000).toISOString() }),
+      });
       return identity;
     },
 

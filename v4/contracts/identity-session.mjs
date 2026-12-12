@@ -25,6 +25,7 @@ export const ACCOUNT_ROLES = Object.freeze(["USER", "ADMIN"]);
 const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
 export const SESSION_IDLE_MILLISECONDS = 7 * DAY_MILLISECONDS;
 export const SESSION_ABSOLUTE_MILLISECONDS = 30 * DAY_MILLISECONDS;
+export const FRESH_AUTH_MILLISECONDS = 5 * 60 * 1000;
 
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const HEX_SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -317,7 +318,7 @@ export function parseSession(item) {
     "sessionIdHash",
     "sessionVersion",
     "userId",
-  ], ["lastActivityAt", "tokenRefresh"]);
+  ], ["lastActivityAt", "tokenRefresh", "freshAuthenticatedAt", "freshAuthExpiresAt"]);
   assertContractHeader(item, ITEM_TYPES.SESSION, "SESSION#");
   const created = new Date(assertIsoTimestamp(item.createdAt, "createdAt")).getTime();
   const authenticated = new Date(assertIsoTimestamp(item.authenticatedAt, "authenticatedAt")).getTime();
@@ -329,6 +330,12 @@ export function parseSession(item) {
   if (activity < created || idle <= activity || absolute <= created || idle > absolute) fail("Session expiry ordering is invalid.");
   if (idle - activity > SESSION_IDLE_MILLISECONDS) fail("Session idle expiry exceeds seven days from activity.");
   if (absolute - created > SESSION_ABSOLUTE_MILLISECONDS) fail("Session absolute expiry exceeds thirty days.");
+  if (Object.hasOwn(item, "freshAuthenticatedAt") || Object.hasOwn(item, "freshAuthExpiresAt")) {
+    const freshAt = Date.parse(assertIsoTimestamp(item.freshAuthenticatedAt, "freshAuthenticatedAt"));
+    const freshUntil = Date.parse(assertIsoTimestamp(item.freshAuthExpiresAt, "freshAuthExpiresAt"));
+    if (freshAt < created || freshUntil <= freshAt || freshUntil - freshAt > FRESH_AUTH_MILLISECONDS
+      || freshUntil > idle || freshUntil > absolute) fail("Session fresh authentication expiry is invalid.");
+  }
   assertDigest(item.cognitoSubjectHash, "cognitoSubjectHash");
   assertDigest(item.csrfTokenHash, "csrfTokenHash");
   assertDigest(item.sessionIdHash, "sessionIdHash");
@@ -353,6 +360,11 @@ export function isSessionValid(session, now = new Date()) {
     && nowMillis < Date.parse(item.absoluteExpiresAt);
 }
 
+export function isSessionFresh(session, now = new Date()) {
+  return isSessionValid(session, now) && Date.parse(session.freshAuthenticatedAt) <= now.getTime()
+    && now.getTime() < Date.parse(session.freshAuthExpiresAt);
+}
+
 export function createAuthTransaction({
   allowedReturnPaths,
   browserBinding,
@@ -361,6 +373,7 @@ export function createAuthTransaction({
   nonce,
   pkceVerifier,
   returnPath,
+  reauthSessionHash,
   state,
 }) {
   assertString(pkceVerifier, "PKCE verifier", 43, 128);
@@ -394,6 +407,7 @@ export function createAuthTransaction({
     pk: `AUTH_TRANSACTION#${stateHash}`,
     pkceVerifier,
     returnPath,
+    ...(reauthSessionHash !== undefined && { reauthSessionHash }),
     stateHash,
     status: "PENDING",
   });
@@ -415,13 +429,14 @@ export function parseAuthTransaction(item) {
       "stateHash",
       "status",
     ],
-    ["pkceVerifier", "usedAt"],
+    ["pkceVerifier", "usedAt", "reauthSessionHash"],
   );
   assertContractHeader(item, ITEM_TYPES.AUTH_TRANSACTION, "AUTH_TRANSACTION#");
   const created = new Date(assertIsoTimestamp(item.createdAt, "createdAt")).getTime();
   const expires = new Date(assertIsoTimestamp(item.expiresAt, "expiresAt")).getTime();
   if (expires <= created || expires - created > 10 * 60 * 1000) fail("Auth transaction expiry ordering is invalid.");
   for (const field of ["browserBindingHash", "nonceHash", "stateHash"]) assertDigest(item[field], field);
+  if (Object.hasOwn(item, "reauthSessionHash")) assertDigest(item.reauthSessionHash, "reauthSessionHash");
   if (item.pk !== `AUTH_TRANSACTION#${item.stateHash}`) fail("Auth transaction key does not match stateHash.");
   // Older USED records still carry a verifier. New consumption removes it.
   if (item.status === "PENDING" || Object.hasOwn(item, "pkceVerifier")) {

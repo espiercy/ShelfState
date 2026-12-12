@@ -13,6 +13,7 @@ import {
   LOGIN_RETURN_PATHS,
   LOGOUT_PATH,
   OPAQUE_BROWSER_VALUE,
+  REAUTHENTICATE_PATH,
   SESSION_COOKIE,
   SESSION_REFRESH_PATH,
 } from "../../contracts/oauth.mjs";
@@ -90,11 +91,37 @@ function requestForbidden() {
 
 function isSessionMutationRequest(event) {
   return event?.version === "2.0" && event.requestContext?.http?.method === "POST"
-    && (event.rawPath === LOGOUT_PATH || event.rawPath === GLOBAL_LOGOUT_PATH || event.rawPath === SESSION_REFRESH_PATH);
+    && [LOGOUT_PATH, GLOBAL_LOGOUT_PATH, SESSION_REFRESH_PATH, REAUTHENTICATE_PATH].includes(event.rawPath);
 }
 
 export function createOAuthHandlers({ authTransactions, applicationSessions, provider, resolveAccount, now = () => new Date() }) {
   if (typeof resolveAccount !== "function") throw new TypeError("Account resolution is required.");
+  async function prepareAuthorization(returnPath, reauthSession) {
+    const state = generateOpaqueIdentifier();
+    const pkceVerifier = generateOpaqueIdentifier();
+    const nonce = generateOpaqueIdentifier();
+    const browserBinding = generateOpaqueIdentifier();
+    const codeChallenge = createHash("sha256").update(pkceVerifier).digest("base64url");
+    const createdAt = now();
+    const expiresAt = new Date(Math.min(createdAt.getTime() + AUTH_TRANSACTION_SECONDS * 1000,
+      reauthSession ? Date.parse(reauthSession.idleExpiresAt) : Infinity));
+    const transaction = createAuthTransaction({
+      allowedReturnPaths: LOGIN_RETURN_PATHS,
+      browserBinding,
+      createdAt: createdAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      nonce,
+      pkceVerifier,
+      returnPath,
+      reauthSessionHash: reauthSession?.sessionIdHash,
+      state,
+    });
+    const location = provider.authorizationUrl({ state, codeChallenge, nonce, reauthenticate: Boolean(reauthSession) });
+    await authTransactions.createAuthTransaction(transaction);
+    const cookieSeconds = Math.ceil((expiresAt.getTime() - createdAt.getTime()) / 1000);
+    return { location, cookies: [hostCookie(AUTH_BINDING_COOKIE, browserBinding, cookieSeconds)] };
+  }
+
   async function begin(rawQueryString) {
     let returnPath;
     try {
@@ -107,26 +134,7 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
     }
 
     try {
-      const state = generateOpaqueIdentifier();
-      const pkceVerifier = generateOpaqueIdentifier();
-      const nonce = generateOpaqueIdentifier();
-      const browserBinding = generateOpaqueIdentifier();
-      const codeChallenge = createHash("sha256").update(pkceVerifier).digest("base64url");
-      const createdAt = now();
-      const expiresAt = new Date(createdAt.getTime() + AUTH_TRANSACTION_SECONDS * 1000);
-      const transaction = createAuthTransaction({
-        allowedReturnPaths: LOGIN_RETURN_PATHS,
-        browserBinding,
-        createdAt: createdAt.toISOString(),
-        expiresAt: expiresAt.toISOString(),
-        nonce,
-        pkceVerifier,
-        returnPath,
-        state,
-      });
-      const location = provider.authorizationUrl({ state, codeChallenge, nonce });
-      await authTransactions.createAuthTransaction(transaction);
-      return response(303, { location, cookies: [hostCookie(AUTH_BINDING_COOKIE, browserBinding, AUTH_TRANSACTION_SECONDS)] });
+      return response(303, await prepareAuthorization(returnPath));
     } catch {
       return oauthFailure(503);
     }
@@ -156,9 +164,19 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
       throw new Error("OAuth callback rejected.");
     }
 
+    const sessionIdentifier = transaction.reauthSessionHash ? readOpaqueCookie(cookies, SESSION_COOKIE) : undefined;
+    if (transaction.reauthSessionHash
+      && (!await applicationSessions.getReauthenticationSession(sessionIdentifier, transaction.reauthSessionHash)
+        || now().getTime() >= Date.parse(transaction.expiresAt))) throw new Error("Reauthentication session unavailable.");
+
     const externalIdentity = await provider.exchangeAndValidate({ code: codes[0], transaction });
     if (now().getTime() >= Date.parse(transaction.expiresAt)) {
       throw new Error("OAuth transaction expired during validation.");
+    }
+    if (transaction.reauthSessionHash) {
+      const reauthenticated = await applicationSessions.reauthenticate({ sessionIdentifier, transaction, externalIdentity });
+      if (!reauthenticated) throw new Error("Reauthentication rejected.");
+      return Object.freeze({ reauthenticated, returnPath: transaction.returnPath });
     }
     const account = await resolveAccount(externalIdentity);
     if (now().getTime() >= Date.parse(transaction.expiresAt)) {
@@ -189,6 +207,13 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
 
     try {
       const credentials = { sessionIdentifier, csrfToken: event.headers[CSRF_HEADER] };
+      if (event.rawPath === REAUTHENTICATE_PATH) {
+        const { session, failure } = await applicationSessions.authenticateMutation(credentials);
+        if (failure === "forbidden") return requestForbidden();
+        if (failure) return authRequired();
+        const { location, cookies } = await prepareAuthorization(LOGIN_RETURN_PATHS[0], session);
+        return response(200, { cookies, json: { authorizationUrl: location } });
+      }
       const outcome = event.rawPath === SESSION_REFRESH_PATH
         ? await applicationSessions.refresh(credentials)
         : await applicationSessions.logout({ ...credentials, allSessions: event.rawPath === GLOBAL_LOGOUT_PATH });
@@ -216,17 +241,19 @@ export function createOAuthHandlers({ authTransactions, applicationSessions, pro
           return oauthFailure();
         }
         try {
-          const { sessionIdentifier, csrfToken } = await applicationSessions.issue({
+          const { sessionIdentifier, csrfToken, absoluteExpiresAt } = result.reauthenticated ?? await applicationSessions.issue({
             account: result.account,
             cognitoSubject: result.externalIdentity.subject,
             serverTokenBundle: provider.serverTokenBundle(result.externalIdentity),
           });
+          const cookieSeconds = absoluteExpiresAt
+            ? Math.max(0, Math.floor((Date.parse(absoluteExpiresAt) - now().getTime()) / 1000)) : SESSION_COOKIE_SECONDS;
           return response(303, {
             location: result.returnPath,
             cookies: [
               CLEAR_BINDING,
-              hostCookie(SESSION_COOKIE, sessionIdentifier, SESSION_COOKIE_SECONDS),
-              hostCookie(CSRF_COOKIE, csrfToken, SESSION_COOKIE_SECONDS),
+              hostCookie(SESSION_COOKIE, sessionIdentifier, cookieSeconds),
+              hostCookie(CSRF_COOKIE, csrfToken, cookieSeconds),
             ],
           });
         } catch {

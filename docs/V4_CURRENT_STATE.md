@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-11. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-12. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -18,51 +18,50 @@ Detailed package rules remain in
 | WP-009 | **Closed and accepted.** Cognito Plus, Managed Login, native invitation, first-login password change, authorization redirect, provider logout, and verified synthetic-user deletion passed real-AWS acceptance. The accepted private invited-user record under `%LOCALAPPDATA%\ShelfState\wp009` has SHA-256 `433247b9789b3c962a4ff757f9d15060b07eda801f917837183c4cacdb420af7`. |
 | WP-010 | **Closed and accepted.** Boundary v3 supported the deployed DynamoDB transaction exercise and a successful Cognito browser callback with PKCE and OIDC validation. Exact synthetic user and transaction cleanup was verified. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
 | WP-011 | **Accepted for continued development with deferred concurrency evidence.** See the [acceptance decision](#wp-011-acceptance-decision). |
-| Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v13, and East v6 are the accepted steady-state defaults. |
+| WP-012 | **Complete and accepted by the owner.** See the [deployment and functional acceptance record](#wp-012-final-acceptance). |
+| Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-012 — Opaque BFF sessions, CSRF, logout, and fresh authentication](V4_IMPLEMENTATION_PLAN.md#wp-012--opaque-bff-sessions-csrf-logout-and-fresh-authentication). Repository slices cover application sessions, current and global logout, server-side Cognito refresh, and fresh authentication. |
-| Repository baseline | PR #50 implemented issuer-bound identity resolution and atomic invitation-bound provisioning. |
-| Development AWS | WP-011 reached `UPDATE_COMPLETE` after one change-set execution with auth runtime boundary v4. The deployed Lambda smoke check and development HTTPS health check passed. |
+| Active package | [WP-013 — Identity vertical-slice proof](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof). The first remaining live exercise is the [deferred DynamoDB provisioning race](#wp-013-evidence-and-remaining-checks). |
+| Repository baseline | WP-012 development integration at `72eb1f4` uses the WP-011 issuer-bound mapping and atomic invitation transaction. |
+| Development AWS | The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
-## Current handoff
+## WP-012 final acceptance
 
-- WP-012 session identifiers are carried in an opaque `__Host-` cookie. The host prefix requires
-  `Path=/` and prevents a related domain from setting the cookie. Session expiry and account-version
-  checks are enforced server-side. Browser code reads `__Host-shelfstate-v4-csrf` and sends its value
-  in `X-CSRF-Token`. Logout verifies the exact development `Origin`, checks the token against the
-  current session, deletes that session, and expires both cookies.
-- Global logout uses the same request protections and conditionally increments the authenticated
-  account's `sessionVersion`. Older sessions are rejected by subsequent authorization checks,
-  even while their records remain. A concurrent callback can finish with the older version, which
-  authorization rejects. A fresh sign-in reads the current version.
-- `POST /api/v1/auth/session/refresh` uses the same request protections and refreshes Cognito
-  credentials through the OAuth token endpoint. A conditional session claim guards the exchange.
-  A returned replacement refresh token supersedes the prior one. Refresh preserves the idle and
-  absolute lifetimes. An explicit `invalid_grant` revokes that session. An interrupted or uncertain
-  exchange leaves the refresh claim in place, so another request cannot reuse the same token.
-  A new sign-in establishes a new session.
-- The [WP-009 client baseline](V4_WP009_COGNITO_LOGIN.md) allows `ALLOW_REFRESH_TOKEN_AUTH` and
-  uses a 30-day refresh token with rotation disabled. Enabling rotation and verifying it in
-  development remain separately authorized work.
-- `POST /api/v1/auth/reauthenticate` uses the same Origin and CSRF checks. Browser code navigates
-  to the returned Cognito authorization URL. Managed Login receives `prompt=login` and returns
-  to the existing callback. The callback verifies a signed `auth_time` later than the transaction's
-  creation second and matches the initiating session and its active issuer-bound identity mapping.
-  One transaction replaces the old session and rotates the CSRF value within the original lifetimes.
-  The initial implementation uses five minutes from `auth_time` as the freshness window, capped
-  by the existing idle and absolute deadlines. Sensitive operations can use `requireFreshMutation`
-  after checking the request Origin and method.
-- The [WP-012 integration package](../v4/infrastructure/README.md#wp-012-development-integration) prepares
-  the five API routes, four exact CloudFront POST path behaviors, scoped runtime access and Cognito
-  rotation for three existing development stacks. AWS deployment remains a separate authorization.
+The owner gave final acceptance on 2026-12-12. All six capabilities passed through the development
+HTTPS edge. Login returned a server-derived principal and issued a host-only Secure, HttpOnly,
+SameSite=Lax opaque session cookie. Cognito credentials stayed server-side. The CSRF checks rejected
+missing and invalid values and an incorrect Origin. Real Cognito refresh persisted the replacement
+token while preserving both session deadlines. Managed Login provided fresh `auth_time`, and
+reauthentication rotated the session and CSRF values for a five-minute freshness window. Current-session
+logout left the independent session valid. Global logout invalidated both prior sessions and a subsequent
+Cognito sign-in established a session on the new account version. Exact-key fixture cleanup was verified.
 
-- The private WP-010 browser acceptance record is under
-  `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`
-  with SHA-256 `ac7460658654066df5a59e1a6d9e3a1c1c52d915b342d43dcc40044e0bc41b5b`.
+Private evidence under `%LOCALAPPDATA%\ShelfState\wp012`
+
+- `execute-20261212T223715Z-5567fc41\edge-resume-closeout.private.json` records deployment, smoke checks,
+  and WestEdge v15 closeout. Both caller windows are closed. AuthBoundary v4 and WestEdge v13 remain
+  available for rollback.
+- `live-session-20261213T005037Z-70e290e4\acceptance.private.json` records login, CSRF, and refresh PASS.
+- `live-session-continuation-20261213T005704Z-cfcfe3ad\acceptance.private.json` records reauthentication,
+  current-session logout, and global logout PASS.
+
+## WP-013 evidence and remaining checks
+
+| Requirement | Evidence and remaining work |
+|---|---|
+| Invite-only browser sign-in and opaque sessions | Reuse WP-009 Managed Login, WP-010 bound callback, WP-011 invited provisioning and expired-invitation rejection, and WP-012 session, CSRF, token isolation, refresh, reauthentication, and logout results. Missing invitations are covered locally. A live denial for a user with no invitation has not been recorded. |
+| Callback negatives and session expiry | WP-008 proved real DynamoDB expiry and conditional single use. WP-010 retained automated callback tampering, expiry, replay, and binding coverage. Lost or replayed callback delivery through the deployed route and auth-specific log correlation remain unverified for WP-013. |
+| Direct API and account-state negatives | WP-012 verified the CloudFront path. Verify equivalent authorization at the direct API origin and denial for a disabled synthetic account on the deployed path. The local account-state and session-version tests remain reusable. |
+| Provisioning concurrency | Exercise the production invitation transaction against development DynamoDB with two attempts for the same identity and invitation. Require evidence of two outstanding requests and one rejected write, one surviving Account/IdentityMap, one consumption, and exact-key cleanup. Record an explicit DynamoDB transaction conflict separately from a failed condition. |
+| Release evidence | The focused auth OpenAPI conformance check and all 197 root `npm test` checks passed, including V3 publish and deployment isolation. Record scoped cost and log evidence from authorized live verification before M2 closure. |
+
+The private WP-010 browser acceptance record is under
+`%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`
+with SHA-256 `ac7460658654066df5a59e1a6d9e3a1c1c52d915b342d43dcc40044e0bc41b5b`.
 
 ### WP-011 acceptance decision
 

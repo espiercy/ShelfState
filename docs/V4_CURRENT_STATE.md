@@ -19,13 +19,14 @@ Detailed package rules remain in
 | WP-010 | **Closed and accepted.** Boundary v3 supported the deployed DynamoDB transaction exercise and a successful Cognito browser callback with PKCE and OIDC validation. Exact synthetic user and transaction cleanup was verified. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
 | WP-011 | **Accepted.** The owner closed the deferred single-winner requirement after the [WP-013 live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance). |
 | WP-012 | **Complete and accepted by the owner.** See the [deployment and functional acceptance record](#wp-012-final-acceptance). |
+| WP-013 and Milestone 2 | **WP-013 accepted with exceptions. Milestone 2 complete with the recorded exceptions.** See the [final human acceptance](#wp-013-final-human-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-013 — Identity vertical-slice proof](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof). The concurrency requirement is closed. The remaining exercise needs separate live authorization. |
+| Active package | [WP-014 — Library DynamoDB and owner-scoped repository foundation](V4_IMPLEMENTATION_PLAN.md#wp-014--library-dynamodb-and-owner-scoped-repository-foundation). The first slice is repository-only. Library table provisioning requires separate authorization. |
 | Repository baseline | WP-012 development integration at `72eb1f4` uses the WP-011 issuer-bound mapping and atomic invitation transaction. |
 | Development AWS | The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -49,22 +50,31 @@ Private evidence under `%LOCALAPPDATA%\ShelfState\wp012`
 - `live-session-continuation-20261213T005704Z-cfcfe3ad\acceptance.private.json` records reauthentication,
   current-session logout, and global logout PASS.
 
-## WP-013 evidence and remaining checks
+## WP-013 final human acceptance
 
-| Requirement | Evidence and remaining work |
+On 2026-12-13 the owner accepted WP-013 with two evidence exceptions and marked Milestone 2 complete.
+The implemented security requirements remain in force. The real-DynamoDB provisioning proof closed
+the deferred WP-011 single-winner requirement.
+
+| Requirement | Accepted evidence |
 |---|---|
-| Invite-only browser sign-in and opaque sessions | Reuse WP-009 Managed Login, WP-010 bound callback, WP-011 invited provisioning and expired-invitation rejection, and WP-012 session, CSRF, token isolation, refresh, reauthentication, and logout results. Missing invitations are covered locally. A live denial for a user with no invitation has not been recorded. |
-| Callback negatives and session expiry | WP-008 proved real DynamoDB expiry and conditional single use. WP-010 retained automated callback tampering, expiry, replay, and binding coverage. Lost or replayed callback delivery through the deployed route and auth-specific log correlation remain unverified for WP-013. |
-| Direct API and account-state negatives | WP-012 verified the CloudFront path. Verify equivalent authorization at the direct API origin and denial for a disabled synthetic account on the deployed path. The local account-state and session-version tests remain reusable. |
+| Invited sign-in and opaque sessions | Reuse WP-009 Managed Login, WP-010 bound callback, WP-011 invited provisioning and expired-invitation rejection, and WP-012 session, CSRF, token isolation, refresh, reauthentication, and logout results. |
+| Callback and replay | **PASS.** The intercepted callback left the transaction PENDING. Delivery consumed it, and replay returned HTTP 400 with the USED row unchanged. |
+| Direct API and account-state negatives | **PASS.** Direct authorization, CSRF and Origin denial, and disabled-account denial through both origins passed. Exact-key cleanup passed. |
 | Provisioning concurrency | **PASS, accepted.** The [live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance) closed the deferred WP-011 requirement. |
-| Release evidence | The focused auth OpenAPI conformance check and all 197 root `npm test` checks passed, including V3 publish and deployment isolation. Record scoped cost and log evidence from authorized live verification before M2 closure. |
+| Uninvited-identity rejection | **PARTIAL, accepted exception.** The live attempt returned HTTP 400 and created no session or identity mapping. CloudTrail recorded a token request. Successful token validation and execution of the missing-invitation branch were not conclusively observed. The missing-invitation branch passed local tests. |
+| Development cost attribution | **PARTIAL, accepted exception.** The December 1–13 query returned no matching tagged costs and all days were provisional. Actual attributable development spend is unverified. The development WAF estimate and Personal cost model remain projections. |
+| Release and audit evidence | Focused auth OpenAPI conformance and all 197 root `npm test` checks passed, including V3 publish and deployment isolation. CloudTrail corroborated synthetic Cognito user creation and deletion. The scoped CloudWatch query returned no events. |
 
 The private WP-010 browser acceptance record is under
 `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`
 with SHA-256 `ac7460658654066df5a59e1a6d9e3a1c1c52d915b342d43dcc40044e0bc41b5b`.
 
-The [remaining verification](V4_WP013_IDENTITY_VERIFICATION.md) combines the open live checks in
-one fixture exercise and one Managed Login interaction. Live execution requires separate approval.
+The [verification procedure](V4_WP013_IDENTITY_VERIFICATION.md) records the completed exercise.
+The sanitized private evidence is under
+`%LOCALAPPDATA%\ShelfState\wp013\identity-verification-20261213T193539Z-1f1b68ac`
+in `operation.ndjson`, `cloudtrail-2.private.json`, and `logs-and-cost.private.json`.
+The operation journal has SHA-256 `f566a72b45b53328dd8775e4cbbd96d3cfa3a5727df524280e42d9d09f52c974`.
 
 ### WP-013 provisioning concurrency acceptance
 

@@ -162,6 +162,7 @@ Do not add another standing reviewer, generalized governance platform, blanket f
 
 ### M2 — Trusted identity boundary (`WP-008`–`WP-013`)
 
+- **Status:** Complete with the exceptions recorded in the [WP-013 final human acceptance](V4_CURRENT_STATE.md#wp-013-final-human-acceptance) on 2026-12-13.
 - **Purpose:** Prove Managed Login through a bound server transaction into an opaque, revocable ShelfState session and immutable internal identity.
 - **Entry:** M1 complete; synthetic invitation can be seeded by an authorized test fixture.
 - **Exit:** A synthetic invited user signs in through TB-09, receives no browser token, reaches an authenticated session endpoint, passes CSRF-protected mutation probe, and is revoked by logout/global logout/disablement.
@@ -441,10 +442,10 @@ The packages below are authorization units. Authorizing one package does not aut
 - **Data/migration:** Cleanup synthetic IdentityMap/Account/Session/Auth Transaction records while retaining test evidence.
 - **Cost:** Small dev test usage across already introduced services; update actual dev run-rate against the Personal model.
 - **Required automated tests:** Real-AWS integration and browser E2E for all scope paths; OpenAPI conformance; direct API authorization negatives; lost/replayed callback; session invalidation; no-token/browser-storage assertion.
-- Reuse the [accepted identity evidence](V4_CURRENT_STATE.md#wp-013-evidence-and-remaining-checks).
+- The owner [accepted WP-013 with two evidence exceptions](V4_CURRENT_STATE.md#wp-013-final-human-acceptance)
+  on 2026-12-13. Uninvited-callback causation and development cost attribution remain PARTIAL.
   The [live DynamoDB proof](V4_CURRENT_STATE.md#wp-013-provisioning-concurrency-acceptance) closed the
-  deferred WP-011 single-winner requirement. The [remaining exercise](V4_WP013_IDENTITY_VERIFICATION.md)
-  covers the direct API, uninvited and disabled-account denial, callback loss and replay, and operational evidence.
+  deferred WP-011 single-winner requirement.
 - **Manual/operational verification:** Review Managed Login redirect and browser storage/cookies; confirm CloudTrail/structured logs correlate the run without sensitive values.
 - **Acceptance criteria:** Invited user reaches an authenticated session; uninvited user cannot; CSRF probe and logout semantics match contracts; direct API is equally protected; E2E confirms no browser Cognito tokens; V3 site/tests/deploy inputs are unchanged.
 - **Completion evidence:** E2E video/screenshot only where useful, exact test counts, correlation IDs/redacted logs, deployed SHA/resources, cost actual, root V3 regression result, commit hash.

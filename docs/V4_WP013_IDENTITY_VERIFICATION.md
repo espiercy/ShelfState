@@ -1,8 +1,11 @@
 # WP-013 remaining identity verification
 
-Use the [accepted evidence index](V4_CURRENT_STATE.md#wp-013-evidence-and-remaining-checks) for
+The owner [accepted the completed exercise with two exceptions](V4_CURRENT_STATE.md#wp-013-final-human-acceptance)
+on 2026-12-13. This procedure records the completed exercise.
+
+Use the [accepted evidence index](V4_CURRENT_STATE.md#wp-013-final-human-acceptance) for
 invited sign-in, sessions, CSRF, refresh, fresh authentication, logout, provisioning concurrency,
-OpenAPI conformance, and V3 isolation. The following exercise requires separate live authorization.
+OpenAPI conformance, and V3 isolation.
 
 ## Development scope
 

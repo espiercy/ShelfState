@@ -149,6 +149,23 @@ export async function proveProvisioningRace(execute, plan, record) {
   }
 }
 
+export function createProvisioningPort(client) {
+  const database = DynamoDBDocumentClient.from(client);
+  const commands = { PutItem: PutCommand, TransactGetItems: TransactGetCommand, TransactWriteItems: TransactWriteCommand };
+  return {
+    execute(operation, input, dispatched) {
+      const command = new commands[operation](input);
+      // The document SDK merges this command stack again during low-level resolution.
+      if (dispatched) command.middlewareStack.add(next => args => {
+        dispatched();
+        return next(args);
+      }, { step: "finalizeRequest", priority: "low", name: "markProvisioningRequestDispatch", override: true });
+      return database.send(command, { abortSignal: AbortSignal.timeout(10_000) });
+    },
+    close: () => client.destroy(),
+  };
+}
+
 function developmentPort() {
   const awsEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^AWS_/i.test(name)));
   function aws(args, env) {
@@ -165,23 +182,10 @@ function developmentPort() {
   });
   assert.equal(actor.Account, AUTH_ACCOUNT, "Unexpected AWS account.");
   assert.ok(actor.Arn?.startsWith(`arn:aws:sts::${AUTH_ACCOUNT}:assumed-role/${role}/`), "Unexpected AWS maintenance identity.");
-  const client = new DynamoDBClient({
+  return createProvisioningPort(new DynamoDBClient({
     region: AUTH_REGION, endpoint: `https://dynamodb.${AUTH_REGION}.amazonaws.com`, maxAttempts: 1,
     credentials: { accessKeyId, secretAccessKey, sessionToken },
-  });
-  const database = DynamoDBDocumentClient.from(client);
-  const commands = { PutItem: PutCommand, TransactGetItems: TransactGetCommand, TransactWriteItems: TransactWriteCommand };
-  return {
-    execute(operation, input, dispatched) {
-      const command = new commands[operation](input);
-      if (dispatched) command.middlewareStack.add(next => args => {
-        dispatched();
-        return next(args);
-      }, { step: "finalizeRequest", priority: "low", name: "markProvisioningRequestDispatch" });
-      return database.send(command, { abortSignal: AbortSignal.timeout(10_000) });
-    },
-    close: () => client.destroy(),
-  };
+  }));
 }
 
 async function main([mode, evidence, ...extra]) {

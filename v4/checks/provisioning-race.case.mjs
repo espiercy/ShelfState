@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as afterTurn } from "node:timers/promises";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { accountKey } from "../contracts/identity-session.mjs";
 import { AUTH_IDENTITY_TABLE } from "../infrastructure/bootstrap/oauth-api-model.mjs";
-import { cleanProvisioningFixture, makeRacePlan, proveProvisioningRace } from "../scripts/prove-provisioning-race.mjs";
+import { cleanProvisioningFixture, createProvisioningPort, makeRacePlan, proveProvisioningRace } from "../scripts/prove-provisioning-race.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
 function fixturePort({ serial = false, reason = "ConditionalCheckFailed" } = {}) {
@@ -51,6 +52,46 @@ function fixturePort({ serial = false, reason = "ConditionalCheckFailed" } = {})
     },
   };
 }
+
+test("WP-013 SDK commands report each competing dispatch exactly once", async () => {
+  const dispatched = new Map();
+  const requests = new Map();
+  const reasons = [{ Code: "None" }, { Code: "TransactionConflict" }, { Code: "None" }];
+  const port = createProvisioningPort(new DynamoDBClient({
+    region: "us-west-2",
+    endpoint: "http://127.0.0.1:1",
+    credentials: { accessKeyId: "fixture", secretAccessKey: "fixture" },
+    maxAttempts: 1,
+    requestHandler: { async handle(request) {
+      const { ClientRequestToken: token } = JSON.parse(new TextDecoder().decode(request.body));
+      assert.ok(!requests.has(token), "Each command must send one request.");
+      requests.set(token, performance.now());
+      await afterTurn();
+      const rejected = token === "second";
+      const body = rejected ? { __type: "TransactionCanceledException", CancellationReasons: reasons } : {};
+      return { response: { statusCode: rejected ? 400 : 200,
+        headers: { "x-amzn-requestid": `local-${token}` }, body: Buffer.from(JSON.stringify(body)) } };
+    } },
+  }));
+  try {
+    const [first, second] = await Promise.allSettled(["first", "second"].map(token =>
+      port.execute("TransactWriteItems", { ClientRequestToken: token, TransactItems: [] }, () => {
+        assert.ok(!dispatched.has(token), "Each command must record only its own dispatch once.");
+        dispatched.set(token, performance.now());
+      })));
+    assert.equal(first.status, "fulfilled");
+    assert.equal(first.value.$metadata.requestId, "local-first");
+    assert.equal(second.status, "rejected");
+    assert.equal(second.reason.name, "TransactionCanceledException");
+    assert.equal(second.reason.$metadata.requestId, "local-second");
+    assert.deepEqual(second.reason.CancellationReasons, reasons);
+    assert.deepEqual([...requests.keys()].sort(), ["first", "second"]);
+    assert.deepEqual([...dispatched.keys()].sort(), ["first", "second"]);
+    for (const [token, sentAt] of requests) assert.ok(dispatched.get(token) <= sentAt);
+  } finally {
+    port.close();
+  }
+});
 
 test("WP-013 race proof distinguishes a failed condition from DynamoDB's transaction-conflict code", async () => {
   for (const reason of ["ConditionalCheckFailed", "TransactionConflict"]) {

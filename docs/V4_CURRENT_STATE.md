@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-12. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-13. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -17,7 +17,7 @@ Detailed package rules remain in
 | WP-008 security closeout | The 39 policy simulations passed at acceptance. WP-010 proved the AuthTransaction operations live through the deployed runtime role. WP-011 successfully committed the identity-account transaction through its deployed role. |
 | WP-009 | **Closed and accepted.** Cognito Plus, Managed Login, native invitation, first-login password change, authorization redirect, provider logout, and verified synthetic-user deletion passed real-AWS acceptance. The accepted private invited-user record under `%LOCALAPPDATA%\ShelfState\wp009` has SHA-256 `433247b9789b3c962a4ff757f9d15060b07eda801f917837183c4cacdb420af7`. |
 | WP-010 | **Closed and accepted.** Boundary v3 supported the deployed DynamoDB transaction exercise and a successful Cognito browser callback with PKCE and OIDC validation. Exact synthetic user and transaction cleanup was verified. See the [WP-010 contract and deployment handoff](V4_WP010_OAUTH_TRANSACTION.md). |
-| WP-011 | **Accepted for continued development with deferred concurrency evidence.** See the [acceptance decision](#wp-011-acceptance-decision). |
+| WP-011 | **Accepted.** The owner closed the deferred single-winner requirement after the [WP-013 live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance). |
 | WP-012 | **Complete and accepted by the owner.** See the [deployment and functional acceptance record](#wp-012-final-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
@@ -25,7 +25,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-013 — Identity vertical-slice proof](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof). The first remaining live exercise is the [deferred DynamoDB provisioning race](#wp-013-evidence-and-remaining-checks). |
+| Active package | [WP-013 — Identity vertical-slice proof](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof). The concurrency requirement is closed. The remaining exercise needs separate live authorization. |
 | Repository baseline | WP-012 development integration at `72eb1f4` uses the WP-011 issuer-bound mapping and atomic invitation transaction. |
 | Development AWS | The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -56,12 +56,29 @@ Private evidence under `%LOCALAPPDATA%\ShelfState\wp012`
 | Invite-only browser sign-in and opaque sessions | Reuse WP-009 Managed Login, WP-010 bound callback, WP-011 invited provisioning and expired-invitation rejection, and WP-012 session, CSRF, token isolation, refresh, reauthentication, and logout results. Missing invitations are covered locally. A live denial for a user with no invitation has not been recorded. |
 | Callback negatives and session expiry | WP-008 proved real DynamoDB expiry and conditional single use. WP-010 retained automated callback tampering, expiry, replay, and binding coverage. Lost or replayed callback delivery through the deployed route and auth-specific log correlation remain unverified for WP-013. |
 | Direct API and account-state negatives | WP-012 verified the CloudFront path. Verify equivalent authorization at the direct API origin and denial for a disabled synthetic account on the deployed path. The local account-state and session-version tests remain reusable. |
-| Provisioning concurrency | Exercise the production invitation transaction against development DynamoDB with two attempts for the same identity and invitation. Require evidence of two outstanding requests and one rejected write, one surviving Account/IdentityMap, one consumption, and exact-key cleanup. Record an explicit DynamoDB transaction conflict separately from a failed condition. |
+| Provisioning concurrency | **PASS, accepted.** The [live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance) closed the deferred WP-011 requirement. |
 | Release evidence | The focused auth OpenAPI conformance check and all 197 root `npm test` checks passed, including V3 publish and deployment isolation. Record scoped cost and log evidence from authorized live verification before M2 closure. |
 
 The private WP-010 browser acceptance record is under
 `%LOCALAPPDATA%\ShelfState\wp010\oauth-acceptance-20261129T155640Z-cef1b28a\wp010-live-browser-acceptance-final.private.json`
 with SHA-256 `ac7460658654066df5a59e1a6d9e3a1c1c52d915b342d43dcc40044e0bc41b5b`.
+
+The [remaining verification](V4_WP013_IDENTITY_VERIFICATION.md) combines the open live checks in
+one fixture exercise and one Managed Login interaction. Live execution requires separate approval.
+
+### WP-013 provisioning concurrency acceptance
+
+The owner accepted the live run at runner revision `11c48e2`. Both requests were outstanding for
+77.2 ms and DynamoDB returned distinct request IDs. One transaction succeeded and the other failed the
+conditions on both IdentityMap and Invitation. A transactional snapshot found one Account, its one
+mapping, one consumed invitation, and no losing account. Conditional cleanup deleted the three owned
+rows, and a final transactional snapshot found all four fixture keys absent. DynamoDB returned no
+`TransactionConflict` code. The evidence establishes single-winner correctness under overlapping
+requests. It provides no measurement of overlapping internal DynamoDB transaction execution.
+
+Private evidence is in
+`%LOCALAPPDATA%\ShelfState\wp013\provisioning-race-20261213T011338Z-b1af5c8b.private.ndjson`
+with SHA-256 `b0d0b73dfd8d26d420191eb088694612bcd3950f3553bdc3c3fb9bd2b887b732`.
 
 ### WP-011 acceptance decision
 
@@ -74,8 +91,8 @@ provisioning support proceeding with dependent work.
   Backend overlap and DynamoDB write contention were not demonstrated.
 - **Scenario B is PASS.** The expired invitation was rejected, its state remained unchanged,
   and no account or identity mapping was created. Cleanup was verified for both scenarios.
-- **The evidence deferral is limited to timing.** [WP-013](V4_IMPLEMENTATION_PLAN.md#wp-013--identity-vertical-slice-proof)
-  must establish real-DynamoDB concurrency correctness before full identity milestone acceptance.
+- **The evidence deferral is closed.** The separate [WP-013 live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance)
+  supplies the single-winner concurrency evidence. The original browser scenario retains its historical PARTIAL result.
 - The sanitized private evidence is in
   `%LOCALAPPDATA%\ShelfState\wp011\live-assisted-20261211T131841Z-39ab44ad`
   (`scenario-A.json`, `scenario-B.json`, and `operation.ndjson`).

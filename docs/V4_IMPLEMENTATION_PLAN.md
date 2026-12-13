@@ -405,7 +405,7 @@ The packages below are authorization units. Authorizing one package does not aut
 - **Data/migration:** IdentityMap persists subject-to-user binding; valid UUIDs are server-generated for new V4 users; account lifecycle/version fields initialized consistently.
 - **Cost:** Conditional DynamoDB writes/reads are usage-driven and already modeled; no new service/fixed charge.
 - **Required automated tests:** Unit normalization/state tests; real-DynamoDB transactional and concurrency tests for duplicate callback, invitation race, reused email/different subject, retired mapping, disabled account, and rollback on partial failure; IAM negatives.
-- The owner approved deferring the outstanding real-DynamoDB concurrency evidence to WP-013 on 2026-12-11. WP-011 is accepted for continued development under the [recorded decision](V4_CURRENT_STATE.md#wp-011-acceptance-decision).
+- The owner approved continued development on 2026-12-11 and subsequently closed the deferred requirement after the [accepted WP-013 live DynamoDB proof](V4_CURRENT_STATE.md#wp-013-provisioning-concurrency-acceptance).
 - **Manual/operational verification:** Use two synthetic dev identities and invitations to inspect mapping/account invariants without production data.
 - **Acceptance criteria:** One external identity maps to exactly one immutable `userId`; concurrent first logins create one account/default role and consume one invitation; no invitation creates nothing; disabled/deleting/retired accounts do not regain access; supplied email/role/userId cannot override authority.
 - **Completion evidence:** Transaction/concurrency results, redacted item invariants, denial cases, test counts, cost note, commit/deployed SHA.
@@ -441,16 +441,10 @@ The packages below are authorization units. Authorizing one package does not aut
 - **Data/migration:** Cleanup synthetic IdentityMap/Account/Session/Auth Transaction records while retaining test evidence.
 - **Cost:** Small dev test usage across already introduced services; update actual dev run-rate against the Personal model.
 - **Required automated tests:** Real-AWS integration and browser E2E for all scope paths; OpenAPI conformance; direct API authorization negatives; lost/replayed callback; session invalidation; no-token/browser-storage assertion.
-- Reuse the [accepted identity evidence](V4_CURRENT_STATE.md#wp-013-evidence-and-remaining-checks). Complete the [deferred WP-011 verification](V4_CURRENT_STATE.md#wp-011-acceptance-decision) by dispatching two competing calls to the existing invitation transaction against development DynamoDB. Confirm one account, one identity mapping, one consumption, and absence of the losing account. This proof requires a separate live authorization.
-- After live authorization, use `node v4/scripts/prove-provisioning-race.mjs --execute-development <absolute private evidence path>`.
-  The runner pins the approved maintenance session and development identity-account table, checks four exact keys,
-  and seeds one synthetic `.invalid` invitation. It submits the two production repository transactions,
-  records SDK dispatch and settlement with DynamoDB request IDs and cancellation reasons, and verifies the four
-  keys together. Overlapping outstanding requests and a failed condition prove a competing write was rejected.
-  Only DynamoDB's `TransactionConflict` code establishes a service-reported transaction conflict. The runner
-  conditionally deletes exact owned rows and verifies absence. If interrupted, the same authorized operator can
-  use `--cleanup-development` with the original evidence path after the first process exits. The procedure
-  needs no browser, Cognito user, invitation email, or operator prompt.
+- Reuse the [accepted identity evidence](V4_CURRENT_STATE.md#wp-013-evidence-and-remaining-checks).
+  The [live DynamoDB proof](V4_CURRENT_STATE.md#wp-013-provisioning-concurrency-acceptance) closed the
+  deferred WP-011 single-winner requirement. The [remaining exercise](V4_WP013_IDENTITY_VERIFICATION.md)
+  covers the direct API, uninvited and disabled-account denial, callback loss and replay, and operational evidence.
 - **Manual/operational verification:** Review Managed Login redirect and browser storage/cookies; confirm CloudTrail/structured logs correlate the run without sensitive values.
 - **Acceptance criteria:** Invited user reaches an authenticated session; uninvited user cannot; CSRF probe and logout semantics match contracts; direct API is equally protected; E2E confirms no browser Cognito tokens; V3 site/tests/deploy inputs are unchanged.
 - **Completion evidence:** E2E video/screenshot only where useful, exact test counts, correlation IDs/redacted logs, deployed SHA/resources, cost actual, root V3 regression result, commit hash.

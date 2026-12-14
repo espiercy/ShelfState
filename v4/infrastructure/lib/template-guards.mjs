@@ -6,6 +6,7 @@ import { assertStaticEdgeTemplate } from "../bootstrap/static-edge-contract.mjs"
 import { assertEdgeRoutingTemplate } from "../bootstrap/edge-routing-contract.mjs";
 import { assertEdgeWafTemplate } from "../bootstrap/edge-waf-contract.mjs";
 import { assertIdentitySessionTemplate } from "../bootstrap/identity-session-contract.mjs";
+import { assertLibraryPersistenceDevelopment, assertLibraryPersistenceTemplate, LIBRARY_PERSISTENCE_PHASE } from "../bootstrap/library-persistence-contract.mjs";
 import { assertDevCognitoLoginTemplate } from "../bootstrap/cognito-login-contract.mjs";
 import { assertOAuthApiTemplate } from "../bootstrap/oauth-api-contract.mjs";
 import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_REGION } from "../bootstrap/oauth-api-model.mjs";
@@ -235,6 +236,22 @@ export function validateFoundationAssembly(assembly, config) {
       `Synthesized topology is missing capabilities: ${[...expectedCapabilities].join(", ")}.`,
     );
   }
+}
+
+export function validateLibraryPersistenceAssembly(assembly, config) {
+  assertLibraryPersistenceDevelopment(config);
+  assert.equal(assembly.stacks.length, 1, "WP-014 must synthesize only the Library persistence stack");
+  const [artifact] = assembly.stacks;
+  assert.equal(artifact.stackName, `${config.namePrefix}-${LIBRARY_PERSISTENCE_PHASE}`);
+  assert.equal(artifact.environment.name, `aws://${config.accountId}/${config.primaryRegion}`);
+  assert.equal(artifact.terminationProtection, true);
+  assert.deepEqual(artifact.template.Metadata?.ShelfState, {
+    Capability: LIBRARY_PERSISTENCE_PHASE, Environment: "dev", Region: config.primaryRegion,
+    WorkPackage: "WP-014", ImplementationPhase: LIBRARY_PERSISTENCE_PHASE,
+  });
+  assertNoDeferredInfrastructure(artifact.template);
+  assertStatefulResourceSafeguards(artifact.template, "dev");
+  assertLibraryPersistenceTemplate(artifact.template, config);
 }
 
 // WP-008 repository-only inspection. This validates both environments without

@@ -9,6 +9,8 @@ import { addEdgeRouting } from "./edge-routing.mjs";
 import { assertEdgeRoutingBindings } from "../bootstrap/edge-routing-contract.mjs";
 import { addEdgeWaf } from "./edge-waf.mjs";
 import { addIdentitySessionPersistence } from "./identity-session.mjs";
+import { addLibraryPersistence } from "./library-persistence.mjs";
+import { assertLibraryPersistenceDevelopment, LIBRARY_PERSISTENCE_PHASE } from "../bootstrap/library-persistence-contract.mjs";
 import { addDevCognitoLogin } from "./cognito-login.mjs";
 import { addOAuthApi } from "./oauth-api.mjs";
 import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, oauthCode, SESSION_INTEGRATION_PHASE } from "../bootstrap/oauth-api-model.mjs";
@@ -40,8 +42,24 @@ export function createEnvironmentTopology(app, config, options = {}) {
   const implementationPhase = options.implementationPhase;
   assert.ok(!(phase && implementationPhase), "Initialization and implementation phases cannot be combined");
   if (implementationPhase !== undefined) {
-    assert.ok(["identity-session", "cognito-login"].includes(implementationPhase), "Unsupported implementation phase");
+    assert.ok(["identity-session", "cognito-login", LIBRARY_PERSISTENCE_PHASE].includes(implementationPhase), "Unsupported implementation phase");
     assert.ok(!Object.hasOwn(options, "initializationBindings"), "Implementation phases do not accept external bindings");
+  }
+  if (implementationPhase === LIBRARY_PERSISTENCE_PHASE) {
+    assertLibraryPersistenceDevelopment(config);
+    const stack = new Stack(app, constructId(config, implementationPhase), {
+      description: "ShelfState V4 dev Library DynamoDB persistence (WP-014)",
+      env: stackEnvironment(config, config.primaryRegion),
+      stackName: stackName(config, implementationPhase),
+      terminationProtection: true,
+    });
+    stack.templateOptions.metadata = { ShelfState: {
+      Capability: implementationPhase, Environment: "dev", Region: config.primaryRegion,
+      WorkPackage: "WP-014", ImplementationPhase: implementationPhase,
+    } };
+    for (const [key, value] of Object.entries(requiredTags(config))) Tags.of(stack).add(key, value);
+    addLibraryPersistence(stack, config);
+    return Object.freeze({ config, stacks: new Map([[implementationPhase, stack]]) });
   }
   if (implementationPhase === "cognito-login") {
     assert.equal(config.environmentName, "dev", "Cognito login resources are dev-only");

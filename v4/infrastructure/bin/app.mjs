@@ -1,8 +1,9 @@
 import { App } from "aws-cdk-lib";
 import { resolveEnvironmentConfig } from "../lib/environment.mjs";
 import { createEnvironmentTopology } from "../lib/topology.mjs";
-import { validateFoundationAssembly, validateIdentitySessionAssembly, validateDevCognitoLoginAssembly, validateLocalApiAssembly, validateLocalCertificateAssembly, validateLocalStaticEdgeAssembly, validateLocalEdgeRoutingAssembly, validateLocalEdgeWafAssembly, validateWp012Assembly } from "../lib/template-guards.mjs";
+import { validateFoundationAssembly, validateIdentitySessionAssembly, validateDevCognitoLoginAssembly, validateLocalApiAssembly, validateLocalCertificateAssembly, validateLocalStaticEdgeAssembly, validateLocalEdgeRoutingAssembly, validateLocalEdgeWafAssembly, validateWp012Assembly, validateLibraryPersistenceAssembly } from "../lib/template-guards.mjs";
 import { SESSION_INTEGRATION_PHASE } from "../bootstrap/oauth-api-model.mjs";
+import { LIBRARY_PERSISTENCE_PHASE } from "../bootstrap/library-persistence-contract.mjs";
 
 const app = new App();
 const environmentName = app.node.tryGetContext("shelfstateEnvironment");
@@ -16,6 +17,7 @@ createEnvironmentTopology(app, config, { ...(phase === undefined ? {} : { initia
   ...(bindings === undefined ? {} : { initializationBindings: bindings }) });
 const assembly = app.synth();
 if (implementationPhase === "cognito-login") validateDevCognitoLoginAssembly(assembly, config);
+else if (implementationPhase === LIBRARY_PERSISTENCE_PHASE) validateLibraryPersistenceAssembly(assembly, config);
 else if (implementationPhase !== undefined) validateIdentitySessionAssembly(assembly, config, implementationPhase);
 else if (phase === undefined) validateFoundationAssembly(assembly, config);
 else if (phase === SESSION_INTEGRATION_PHASE) validateWp012Assembly(assembly, config, bindings);

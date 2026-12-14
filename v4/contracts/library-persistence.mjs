@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 export const LIBRARY_CONTRACT_VERSION = 1;
+export const LIBRARY_OWNER_KEY_PREFIX = "USER#";
 export const LIBRARY_CONTROL_KEY = "CONTROL";
 export const LIBRARY_ITEM_TYPES = Object.freeze({
   CONTROL: "LibraryControl",
@@ -18,7 +19,7 @@ function uuid(value, name, pattern = UUID_V4) {
 }
 
 export function libraryPartitionKey(userId) {
-  return `USER#${uuid(userId, "library owner")}`;
+  return `${LIBRARY_OWNER_KEY_PREFIX}${uuid(userId, "library owner")}`;
 }
 
 export function libraryGenerationPrefix(generationId) {

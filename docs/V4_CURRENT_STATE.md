@@ -26,9 +26,24 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-014 — Library DynamoDB and owner-scoped repository foundation](V4_IMPLEMENTATION_PLAN.md#wp-014--library-dynamodb-and-owner-scoped-repository-foundation). The first slice is repository-only. Library table provisioning requires separate authorization. |
-| Repository baseline | WP-012 development integration at `72eb1f4` uses the WP-011 issuer-bound mapping and atomic invitation transaction. |
+| Active package | [WP-014 — Library DynamoDB and owner-scoped repository foundation](V4_IMPLEMENTATION_PLAN.md#wp-014--library-dynamodb-and-owner-scoped-repository-foundation). The [Library persistence candidate](#wp-014-library-persistence-candidate) is verified locally. Library table provisioning requires separate authorization. |
+| Repository baseline | The owner-scoped Library repository at `5b06404` is accepted as locally complete. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-014 Library persistence candidate
+
+The `library-persistence` implementation phase synthesizes only the new
+`shelfstate-v4-dev-library-persistence` stack in the accepted `us-west-2` development account.
+Use `npm run infra:synth:wp014:dev` from `v4` with `SHELFSTATE_DEV_AWS_ACCOUNT_ID` explicitly set.
+The candidate creates the `shelfstate-v4-dev-library` table with a string `pk` and `sk`, Standard
+On-Demand capacity, 35-day PITR, AWS-owned encryption, deletion protection, and retention on
+deletion or replacement. The template specifies neither indexes nor Streams.
+
+The `shelfstate-v4-dev-library-persistence` managed policy is unattached. It scopes `GetItem`,
+`Query`, transactional `PutItem` and `ConditionCheckItem` to the table and `USER#` key namespace.
+The existing repository resolves the exact authenticated owner partition and builds the CONTROL
+condition and staged item. Table creation, deployment authority and real-DynamoDB verification
+require separate authorization.
 
 ## WP-012 final acceptance
 

@@ -28,9 +28,36 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). The first slice covers common contracts and core Library resources. |
+| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library contract checkpoint](#wp-016-core-library-contract-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-016 core Library contract checkpoint
+
+The [OpenAPI 3.1 entry point](../v4/contracts/api.openapi.json) documents public health and reuses the unchanged
+[deployed authentication fragment](../v4/contracts/oauth.openapi.json). The core Library route contracts are
+locally verified. Their handlers belong to later work packages.
+
+| Surface | Contract |
+|---|---|
+| Current library | `GET /api/v1/library` returns bounded pages from one coherent generation and library revision. Clients buffer pages until the terminal page. `PUT /api/v1/library` is the explicit, CSRF-protected, idempotent empty-library initializer for WP-019. |
+| Book and Bookshelf resources | Collections support `GET` and `POST`. Items support `GET` and `PATCH`. Book movement updates canonical `bookshelfId` by `PATCH`. Book deletion uses `DELETE` with generation and revision query preconditions. |
+| Structural delete | `POST /api/v1/bookshelves/{bookshelfId}/delete` requires idempotency and both optimistic preconditions. The server reassigns all affected Books to the explicit default. An in-place operation is atomic. Oversized work returns `409 STRUCTURAL_OPERATION_UNAVAILABLE` until WP-031 can return `202` for an owned operation. |
+| Request boundary | Library ownership comes from the active session. Unsafe requests require the session-bound CSRF header and exact Origin. Creates and structural delete require an `Idempotency-Key`. Foreign and absent resources share one `404`. Error bodies contain stable codes and safe messages, with an optional request correlation ID and bounded field issues. |
+
+The library response page size defaults to 25 and is capped at 50. Cursors bind to owner, active generation,
+library revision and query. A continuation conflict requires discarding the partial snapshot and starting again.
+The [WP-015 working limits](#wp-015-library-domain-checkpoint) still govern fields and command size.
+
+The v1.0.0 OpenAPI entry point has SHA-256 `27291be3c24db5c9b172c137340791fb82a679ef7cc5c2c75a19a2f39d91fc27`.
+Eight local contract checks and the deployed-auth OpenAPI regression passed. OpenAPI 3.1 validation passed on
+both documents. Draft 2020-12 validation accepted 23 examples and rejected 12 invalid payloads. Independent
+review findings were corrected by binding idempotency replay to all semantic inputs and capping the
+synchronous delete response at 96 reassignments. Matching authorized replays return the original result
+even after the target has been deleted.
+
+Remaining WP-016 families cover transfers, imports and exports, operation status, invitation administration,
+account self-service and administrative lifecycle, and persisted-library migration.
 
 ## WP-015 Library domain checkpoint
 

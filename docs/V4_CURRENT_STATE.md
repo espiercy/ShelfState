@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-13. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-14. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -20,30 +20,43 @@ Detailed package rules remain in
 | WP-011 | **Accepted.** The owner closed the deferred single-winner requirement after the [WP-013 live DynamoDB proof](#wp-013-provisioning-concurrency-acceptance). |
 | WP-012 | **Complete and accepted by the owner.** See the [deployment and functional acceptance record](#wp-012-final-acceptance). |
 | WP-013 and Milestone 2 | **WP-013 accepted with exceptions. Milestone 2 complete with the recorded exceptions.** See the [final human acceptance](#wp-013-final-human-acceptance). |
+| WP-014 | **Complete and accepted by the owner.** See the [Library persistence acceptance record](#wp-014-final-human-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-014 — Library DynamoDB and owner-scoped repository foundation](V4_IMPLEMENTATION_PLAN.md#wp-014--library-dynamodb-and-owner-scoped-repository-foundation). The [Library persistence candidate](#wp-014-library-persistence-candidate) is verified locally. Library table provisioning requires separate authorization. |
-| Repository baseline | The owner-scoped Library repository at `5b06404` is accepted as locally complete. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
-| Development AWS | The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+| Active package | [WP-015 — Library domain schemas and bookshelf invariants](V4_IMPLEMENTATION_PLAN.md#wp-015--library-domain-schemas-and-bookshelf-invariants). The first slice is repository-only. |
+| Repository baseline | The owner-scoped Library repository at `5b06404` and the Library infrastructure at `661dbea` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
+| Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
-## WP-014 Library persistence candidate
+## WP-014 final human acceptance
 
-The `library-persistence` implementation phase synthesizes only the new
-`shelfstate-v4-dev-library-persistence` stack in the accepted `us-west-2` development account.
-Use `npm run infra:synth:wp014:dev` from `v4` with `SHELFSTATE_DEV_AWS_ACCOUNT_ID` explicitly set.
-The candidate creates the `shelfstate-v4-dev-library` table with a string `pk` and `sk`, Standard
-On-Demand capacity, 35-day PITR, AWS-owned encryption, deletion protection, and retention on
-deletion or replacement. The template specifies neither indexes nor Streams.
+The owner gave final acceptance on 2026-12-14. The development stack reached `CREATE_COMPLETE`
+with termination protection enabled. The deployed `shelfstate-v4-dev-library` table uses string
+`pk` and `sk`, Standard On-Demand capacity, 35-day PITR, AWS-owned encryption, deletion protection,
+and retention on deletion or replacement. Indexes and Streams are absent. Six existing development
+stacks were unchanged and both caller windows were verified closed.
 
-The `shelfstate-v4-dev-library-persistence` managed policy is unattached. It scopes `GetItem`,
-`Query`, transactional `PutItem` and `ConditionCheckItem` to the table and `USER#` key namespace.
-The existing repository resolves the exact authenticated owner partition and builds the CONTROL
-condition and staged item. Table creation, deployment authority and real-DynamoDB verification
-require separate authorization.
+The live repository exercise passed strong reads, CONTROL retrieval and fencing, conditional
+staging, real cursor pagination, and owner isolation. DynamoDB rejected duplicate, stale-revision,
+and other-owner staging. The cleanup harness initially stopped before deletion because its
+comparison depended on attribute order. This was a nonblocking tooling issue. Cleanup-only
+recovery conditionally deleted six rows and strongly verified all eight planned keys absent.
+
+Representative fixture sizes were 191–461 bytes as UTF-8 JSON. DynamoDB reported one capacity
+unit per sampled strong point read or query page, four units for successful staging, ten for
+the seed transaction, and twelve for cleanup. The exercise used the approved maintenance role.
+The Library policy has zero attachments. Verify its effective permissions when the application
+runtime is connected.
+
+Private evidence under `%LOCALAPPDATA%\ShelfState\wp014`
+
+- `library-deploy-20261214T003215Z-74c9907b\closeout.private.json`, SHA-256
+  `228e4aacac406e2e498c88b97dd31d6b6527b3e1b8f2b4b7976c5d791bf7f663`.
+- `repository-verification-20261214T004136Z-0f222a7d\operation.ndjson`, SHA-256
+  `62ada58c2df8be8435d79cf7c05281867d859658140610dff1698ec5d1a4e852`.
 
 ## WP-012 final acceptance
 

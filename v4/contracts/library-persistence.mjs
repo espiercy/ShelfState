@@ -1,0 +1,119 @@
+import { createHash } from "node:crypto";
+
+export const LIBRARY_CONTRACT_VERSION = 1;
+export const LIBRARY_CONTROL_KEY = "CONTROL";
+export const LIBRARY_ITEM_TYPES = Object.freeze({
+  CONTROL: "LibraryControl",
+  GENERATION: "LibraryGeneration",
+  BOOK: "Book",
+  BOOKSHELF: "Bookshelf",
+});
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const RESOURCE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function uuid(value, name, pattern = UUID_V4) {
+  if (typeof value !== "string" || !pattern.test(value)) throw new TypeError(`Invalid ${name}.`);
+  return value;
+}
+
+export function libraryPartitionKey(userId) {
+  return `USER#${uuid(userId, "library owner")}`;
+}
+
+export function libraryGenerationPrefix(generationId) {
+  return `GEN#${uuid(generationId, "library generation")}#`;
+}
+
+export function libraryGenerationKey(generationId) {
+  return `${libraryGenerationPrefix(generationId)}META`;
+}
+
+export function libraryBookKey(generationId, bookId) {
+  return `${libraryGenerationPrefix(generationId)}BOOK#${uuid(bookId, "book ID", RESOURCE_UUID)}`;
+}
+
+export function libraryBookshelfKey(generationId, bookshelfId) {
+  return `${libraryGenerationPrefix(generationId)}SHELF#${uuid(bookshelfId, "bookshelf ID", RESOURCE_UUID)}`;
+}
+
+export function libraryIdempotencyKey(operationType, requestKey) {
+  if (typeof operationType !== "string" || !/^[a-z][a-z0-9.-]{0,63}$/.test(operationType)) {
+    throw new TypeError("Invalid library idempotency operation scope.");
+  }
+  if (typeof requestKey !== "string" || !/^[\x21-\x7e]{1,128}$/.test(requestKey)) {
+    throw new TypeError("Invalid library idempotency request key.");
+  }
+  return `IDEMPOTENCY#${operationType}#${createHash("sha256").update(requestKey).digest("hex")}`;
+}
+
+export function libraryOperationKey(operationId) {
+  return `OPERATION#${uuid(operationId, "library operation ID")}`;
+}
+
+function assertTimestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+    || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) {
+    throw new TypeError("Invalid library UTC timestamp.");
+  }
+}
+
+export function assertLibraryRevision(revision) {
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new TypeError("Invalid library revision.");
+}
+
+function assertItem(item, key, itemType) {
+  if (item?.contractVersion !== LIBRARY_CONTRACT_VERSION || item.itemType !== itemType
+    || item.pk !== key.pk || item.sk !== key.sk) {
+    throw new TypeError("Library item does not match the requested key and contract.");
+  }
+}
+
+export function parseLibraryControl(item, pk) {
+  assertItem(item, { pk, sk: LIBRARY_CONTROL_KEY }, LIBRARY_ITEM_TYPES.CONTROL);
+  uuid(item.activeGeneration, "active library generation");
+  assertLibraryRevision(item.libraryRevision);
+  if (item.activeOperation === undefined) return Object.freeze({ ...item });
+
+  const fence = item.activeOperation;
+  libraryOperationKey(fence?.operationId);
+  uuid(fence.attemptId, "library operation attempt ID");
+  assertTimestamp(fence.expiresAt);
+  if (fence.sourceGeneration !== item.activeGeneration || fence.sourceLibraryRevision !== item.libraryRevision) {
+    throw new TypeError("Library operation fence does not match CONTROL.");
+  }
+  return Object.freeze({ ...item, activeOperation: Object.freeze({ ...fence }) });
+}
+
+export function createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt }) {
+  libraryOperationKey(operationId);
+  uuid(attemptId, "library operation attempt ID");
+  assertTimestamp(createdAt);
+  return Object.freeze({
+    pk, sk: libraryGenerationKey(generationId), itemType: LIBRARY_ITEM_TYPES.GENERATION,
+    contractVersion: LIBRARY_CONTRACT_VERSION, generationId, operationId, attemptId, createdAt,
+  });
+}
+
+export function parseLibraryGenerationItem(item, pk, generationId) {
+  const type = item?.itemType;
+  if (type === LIBRARY_ITEM_TYPES.GENERATION) {
+    assertItem(item, { pk, sk: libraryGenerationKey(generationId) }, type);
+    libraryOperationKey(item.operationId);
+    uuid(item.attemptId, "library operation attempt ID");
+  } else if (type === LIBRARY_ITEM_TYPES.BOOK || type === LIBRARY_ITEM_TYPES.BOOKSHELF) {
+    const isBook = type === LIBRARY_ITEM_TYPES.BOOK;
+    const sk = isBook ? libraryBookKey(generationId, item.id) : libraryBookshelfKey(generationId, item.id);
+    assertItem(item, { pk, sk }, type);
+    assertLibraryRevision(item.entityRevision);
+    assertTimestamp(item.updatedAt);
+    if (item.updatedAt < item.createdAt) throw new TypeError("Library item update predates creation.");
+    if (isBook) uuid(item.bookshelfId, "bookshelf ID", RESOURCE_UUID);
+    if (Object.hasOwn(item, "bookIds")) throw new TypeError("Library items cannot store reverse book membership.");
+  } else {
+    throw new TypeError("Unexpected library generation item type.");
+  }
+  if (item.generationId !== generationId) throw new TypeError("Library item has the wrong generation.");
+  assertTimestamp(item.createdAt);
+  return Object.freeze({ ...item });
+}

@@ -13,6 +13,12 @@ import {
 } from "../../contracts/identity-session.mjs";
 import { OPAQUE_BROWSER_VALUE } from "../../contracts/oauth.mjs";
 
+const authenticatedPrincipals = new WeakSet();
+
+export function isAuthenticatedPrincipal(value) {
+  return authenticatedPrincipals.has(value);
+}
+
 export function createApplicationSessions({ sessions, accounts, provider, now = () => new Date() }) {
   async function authenticate(sessionIdentifier) {
     const session = await sessions.getValidSession({ sessionIdentifier, now: now() });
@@ -46,6 +52,20 @@ export function createApplicationSessions({ sessions, accounts, provider, now = 
   }
 
   return Object.freeze({
+    // Scope the server-only principal to an authenticated operation.
+    async withAuthenticatedPrincipal(sessionIdentifier, use) {
+      const authenticated = await authenticate(sessionIdentifier);
+      if (!authenticated) return undefined;
+      const { userId, role, sessionVersion } = authenticated.account;
+      const principal = Object.freeze({ userId, role, sessionVersion });
+      authenticatedPrincipals.add(principal);
+      try {
+        return await use(principal);
+      } finally {
+        authenticatedPrincipals.delete(principal);
+      }
+    },
+
     async issue({ account, cognitoSubject, serverTokenBundle }) {
       if (account?.status !== "ACTIVE") throw new Error("Account is unavailable for session issuance.");
       const created = now();

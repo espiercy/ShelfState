@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ShelfState V4 API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "The v1 contract for ShelfState development. Health and authentication describe the deployed surface. Library operations define the contract for subsequent implementation. All Library operations require an active ShelfState session and an eligible account. The server derives ownership from the session and uses only that owner's active library, including for ADMIN. Direct API requests use the same authentication, CSRF and ownership checks. A new entity mutation checks the active generation, writer fence and any required entity revision atomically with the change. Each successful logical mutation advances the library revision once. Reject undeclared or repeated Library query parameters and undeclared JSON fields. All Library responses use Cache-Control: no-store. Handle infrastructure-generated failures by status and avoid displaying raw provider bodies."
   },
   "servers": [{"url": "https://dev.shelfstate.codecorax.com"}],
@@ -608,6 +608,345 @@
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
+    },
+    "/api/v1/imports/uploads": {
+      "post": {
+        "operationId": "createImportUpload",
+        "summary": "Authorize one staged import upload",
+        "description": "Reserve one temporary upload for the authenticated owner and return an opaque uploadId plus a short-lived, exact HTTPS PUT grant. No import or library mutation starts. Use the known-size file as the request body and send the returned headers exactly. The HTTP client supplies the declared Content-Length from the file. The grant is restricted to that length, application/json, and the declared SHA-256. The conditional PUT creates the staged object at most once. Preserve that immutable staged object through the last outstanding grant's expiry so early cleanup cannot allow recreation. Closing future issuance or signing out does not revoke an outstanding bearer URL. Use neither ShelfState cookies nor ambient credentials for the transfer. Disable referrer and redirects, keep the URL in memory only, and redact it from telemetry, logs, and errors. If a conditional PUT may already have succeeded, use the same uploadId when submitting the import. An authorized matching idempotent retry while the grant is open returns the original reservation and does not extend its initial expiry. Once the grant expires or the reservation is claimed, return UPLOAD_GRANT_CLOSED for that replay. An explicitly new upload uses a new key.",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only. The decoded request body is limited to 4,096 UTF-8 bytes before parsing. Reject undeclared fields.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/CreateImportUpload"},
+              "example": {
+                "contentType": "application/json",
+                "sizeBytes": 3,
+                "checksumSha256": "yj0WO6sFU4GCciYUBWjzvvfqrBh869doeOC2Pp5EI1Y="
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An exact PUT authorization and its upload reservation",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ImportUploadAuthorization"},
+                "examples": {
+                  "upload": {
+                    "summary": "A synthetic contract example. The example.invalid URL is inert.",
+                    "value": {
+                      "uploadId": "00000000-0000-4000-8000-000000000041",
+                      "availableUntil": "2026-12-15T16:00:00.000Z",
+                      "transfer": {
+                        "url": "https://transfer.example.invalid/example-upload",
+                        "method": "PUT",
+                        "expiresAt": "2026-12-14T16:05:00.000Z",
+                        "expiresInSeconds": 300
+                      },
+                      "headers": {
+                        "Content-Type": "application/json",
+                        "If-None-Match": "*",
+                        "x-amz-checksum-sha256": "yj0WO6sFU4GCciYUBWjzvvfqrBh869doeOC2Pp5EI1Y="
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/TransferConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/imports": {
+      "post": {
+        "operationId": "startLibraryImport",
+        "summary": "Start an owned native Library import",
+        "description": "Submit an opaque uploadId from a completed owned upload and both preconditions for the current Library snapshot. A wrong-owner, unknown, or expired staging reservation returns the same 404. An uploaded file remains eligible through its staging deadline after the PUT grant expires. UPLOAD_NOT_READY indicates an owned upload whose reserved PUT has not completed. An unexpired upload can be claimed by only one logical import. Resolve matching idempotent retries before checking claim or current revision. The operation revalidates ownership, immutable uploaded object identity, size, content type, and SHA-256. Fully validate the file, native format, relationships, resulting collection bounds, and domain invariants before staging Library data. Replace requires deliberate destructive confirmation. Merge retains unrelated records and uses immutable IDs with the chosen conflict strategy. The backend binds the source to the server-verified generation and library revision, rechecks it under the writer fence, and activates the complete validated generation atomically. Stale or invalid input leaves the active library unchanged.",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only. The decoded request body is limited to 4,096 UTF-8 bytes before parsing. Reject undeclared fields.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/StartLibraryImport"},
+              "examples": {
+                "merge": {
+                  "value": {
+                    "uploadId": "00000000-0000-4000-8000-000000000041",
+                    "expectedGeneration": "00000000-0000-4000-8000-000000000042",
+                    "expectedLibraryRevision": 5,
+                    "mode": "merge",
+                    "conflictStrategy": "keep-current"
+                  }
+                },
+                "replace": {
+                  "value": {
+                    "uploadId": "00000000-0000-4000-8000-000000000041",
+                    "expectedGeneration": "00000000-0000-4000-8000-000000000042",
+                    "expectedLibraryRevision": 5,
+                    "mode": "replace",
+                    "confirmReplace": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The owned operation was accepted. Location matches statusUrl. A matching retry returns the same operation; begin polling using Retry-After when present.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Location": {"$ref": "#/components/headers/OperationLocation"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OperationAccepted"},
+                "example": {
+                  "operationId": "00000000-0000-4000-8000-000000000043",
+                  "statusUrl": "/api/v1/operations/00000000-0000-4000-8000-000000000043"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/TransferConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/exports": {
+      "post": {
+        "operationId": "startLibraryExport",
+        "summary": "Start an owned coherent Library export",
+        "description": "Send no request body. Capture the authoritative active generation and library revision before the first page and read them again after the final page. Publish a complete versioned logical Library file only if both values still match. Otherwise discard the result and retry within bounded work or fail safely. Poll the operation and use its downloadRequestUrl to request a separate short-lived grant. An idempotent retry returns the same operation.",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "responses": {
+          "202": {
+            "description": "The owned operation was accepted. Location matches statusUrl. A matching retry returns the same operation; begin polling using Retry-After when present.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Location": {"$ref": "#/components/headers/OperationLocation"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OperationAccepted"},
+                "example": {
+                  "operationId": "00000000-0000-4000-8000-000000000044",
+                  "statusUrl": "/api/v1/operations/00000000-0000-4000-8000-000000000044"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/exports/{operationId}/download": {
+      "post": {
+        "operationId": "authorizeExportDownload",
+        "summary": "Authorize download of a completed owned export",
+        "description": "Send no request body. Revalidate the active session, ownership and successful export before each grant. A wrong-owner, unknown, expired or non-export reference gets the same 404 as an absent artifact. If the owned export is still pending or failed, return EXPORT_NOT_READY and consult its status. This request issues a grant only; retries do not start a new export or extend artifact retention. Use the exact HTTPS GET URL without cookies, ambient credentials, referrer or redirects. The direct artifact response must also send Cache-Control: no-store. Keep the URL in memory only and redact it from telemetry, logs and errors. After grant expiry request a new authorized grant only while the same artifact remains available.",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/OperationId"},
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact HTTPS GET authorization for an existing artifact",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ExportDownloadAuthorization"},
+                "examples": {
+                  "download": {
+                    "summary": "A synthetic contract example. The example.invalid URL is inert.",
+                    "value": {
+                      "transfer": {
+                        "url": "https://transfer.example.invalid/example-download",
+                        "method": "GET",
+                        "expiresAt": "2026-12-14T16:05:00.000Z",
+                        "expiresInSeconds": 300
+                      },
+                      "fileName": "shelfstate-export.json",
+                      "contentType": "application/json",
+                      "sizeBytes": 3,
+                      "checksumSha256": "yj0WO6sFU4GCciYUBWjzvvfqrBh869doeOC2Pp5EI1Y="
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/TransferConflict"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/operations/{operationId}": {
+      "get": {
+        "operationId": "getLibraryOperation",
+        "summary": "Read one owned Library operation",
+        "description": "Resolve exactly one operation for the authenticated owner. An absent, expired, or out-of-scope operation has the same 404 response, including for ADMIN. QUEUED and RUNNING are pending. Poll with Retry-After when supplied, otherwise use bounded backoff. Stop polling on SUCCEEDED, FAILED, or 404. FAILED is a terminal operation result returned with HTTP 200. Retrying the original command with the same idempotency key returns the same operation; a deliberate new command has a new key and must satisfy its own prerequisites. A completed export exposes only an application route for requesting a fresh download grant. This endpoint returns no signed transfer capability.",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/OperationId"}, {"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "Current operation state. Pending responses may include Retry-After.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/LibraryOperation"},
+                "examples": {
+                  "queued": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000044",
+                      "kind": "EXPORT",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "QUEUED"
+                    }
+                  },
+                  "running": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000044",
+                      "kind": "EXPORT",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "RUNNING"
+                    }
+                  },
+                  "exportSucceeded": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000044",
+                      "kind": "EXPORT",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "SUCCEEDED",
+                      "result": {
+                        "downloadRequestUrl": "/api/v1/exports/00000000-0000-4000-8000-000000000044/download",
+                        "availableUntil": "2026-12-15T16:00:00.000Z"
+                      }
+                    }
+                  },
+                  "importSucceeded": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000043",
+                      "kind": "IMPORT",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "SUCCEEDED",
+                      "result": {"library": {"generationId": "00000000-0000-4000-8000-000000000045", "libraryRevision": 6}}
+                    }
+                  },
+                  "importFailed": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000043",
+                      "kind": "IMPORT",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "FAILED",
+                      "failure": {
+                        "code": "INVALID_IMPORT",
+                        "message": "The import file is invalid.",
+                        "fieldIssues": [{"field": "books[0].bookshelfId", "code": "INVALID_VALUE"}]
+                      }
+                    }
+                  },
+                  "shelfDeletionSucceeded": {
+                    "value": {
+                      "operationId": "00000000-0000-4000-8000-000000000046",
+                      "kind": "BOOKSHELF_DELETE",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "updatedAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z",
+                      "state": "SUCCEEDED",
+                      "result": {
+                        "library": {"generationId": "00000000-0000-4000-8000-000000000047", "libraryRevision": 7},
+                        "deletedBookshelfId": "00000000-0000-4000-8000-000000000048",
+                        "destinationBookshelfId": "00000000-0000-4000-8000-000000000049",
+                        "reassignedBookCount": 132
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
     }
   },
   "components": {
@@ -616,6 +955,10 @@
       "sessionCsrf": {"$ref": "./oauth.openapi.json#/components/securitySchemes/sessionCsrf"}
     },
     "headers": {
+      "NoReferrer": {
+        "description": "Transfer grant responses must not be used as a referrer.",
+        "schema": {"type": "string", "const": "no-referrer"}
+      },
       "NoStore": {"$ref": "./oauth.openapi.json#/components/headers/NoStore"},
       "RequestId": {
         "description": "Opaque, non-sensitive server-generated request identifier for diagnostics. If correlationId appears in an application error body, it matches this value.",
@@ -640,6 +983,7 @@
       }
     },
     "parameters": {
+      "OperationId": {"name": "operationId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/UuidV4"}},
       "Origin": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1logout/post/parameters/0"},
       "IdempotencyKey": {
         "name": "Idempotency-Key",
@@ -1017,6 +1361,294 @@
         },
         "description": "The status URL identifies this operationId and is accessible only to the authenticated owner."
       },
+      "TransferUrl": {
+        "type": "string",
+        "maxLength": 8192,
+        "minLength": 1,
+        "format": "uri",
+        "pattern": "^https://[^/?#@\\s]+/[^#\\s]+$",
+        "description": "Opaque single-action bearer URL for the trusted transfer service. Follow only the exact returned HTTPS URL using the supplied method and headers. Never parse it as an application identifier, follow redirects, persist it, or expose it in logs, referrers, or errors."
+      },
+      "TransferSizeBytes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 134217728,
+        "description": "Working ceiling of 128 MiB for the uncompressed UTF-8 JSON file. A staged object's byte count must exactly match its declared size."
+      },
+      "Sha256Base64": {
+        "type": "string",
+        "maxLength": 44,
+        "minLength": 44,
+        "pattern": "^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$",
+        "description": "Padded standard base64 encoding of the 32-byte SHA-256 digest of the exact file bytes."
+      },
+      "CreateImportUpload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contentType", "sizeBytes", "checksumSha256"],
+        "properties": {
+          "contentType": {"type": "string", "const": "application/json"},
+          "sizeBytes": {"$ref": "#/components/schemas/TransferSizeBytes"},
+          "checksumSha256": {"$ref": "#/components/schemas/Sha256Base64"}
+        },
+        "description": "Send metadata for one bounded UTF-8 JSON file. Do not send file bytes to this API."
+      },
+      "ImportUploadAuthorization": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["uploadId", "availableUntil", "transfer", "headers"],
+        "properties": {
+          "uploadId": {"$ref": "#/components/schemas/UuidV4"},
+          "availableUntil": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Authoritative deadline for an import to claim the owned uploaded file. Independent of the shorter PUT grant. Staging lasts approximately 24 hours."
+          },
+          "transfer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "expiresAt", "expiresInSeconds", "method"],
+            "properties": {
+              "url": {"$ref": "#/components/schemas/TransferUrl"},
+              "expiresAt": {"$ref": "#/components/schemas/Timestamp"},
+              "expiresInSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+              "method": {"type": "string", "const": "PUT"}
+            },
+            "description": "Grant deadline is no later than five minutes from issuance or the staging deadline, whichever comes first."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["Content-Type", "If-None-Match", "x-amz-checksum-sha256"],
+            "properties": {
+              "Content-Type": {"type": "string", "const": "application/json"},
+              "If-None-Match": {"type": "string", "const": "*"},
+              "x-amz-checksum-sha256": {"$ref": "#/components/schemas/Sha256Base64"}
+            },
+            "description": "Exact request headers for the signed PUT. The client uses a known-length body matching the original size and lets its HTTP stack send Content-Length."
+          }
+        }
+      },
+      "StartLibraryImport": {
+        "description": "Select one mode and supply both source snapshot preconditions. The opaque uploadId can refer only to a staged upload owned by the current session principal. The server compares the preconditions to its authoritative current Library.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["uploadId", "expectedGeneration", "expectedLibraryRevision", "mode", "conflictStrategy"],
+            "properties": {
+              "uploadId": {"$ref": "#/components/schemas/UuidV4"},
+              "expectedGeneration": {"$ref": "#/components/schemas/GenerationId"},
+              "expectedLibraryRevision": {"$ref": "#/components/schemas/Revision"},
+              "mode": {"type": "string", "const": "merge"},
+              "conflictStrategy": {
+                "type": "string",
+                "enum": ["keep-current", "use-imported"],
+                "description": "Choice for differing records with the same immutable ID."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["uploadId", "expectedGeneration", "expectedLibraryRevision", "mode", "confirmReplace"],
+            "properties": {
+              "uploadId": {"$ref": "#/components/schemas/UuidV4"},
+              "expectedGeneration": {"$ref": "#/components/schemas/GenerationId"},
+              "expectedLibraryRevision": {"$ref": "#/components/schemas/Revision"},
+              "mode": {"type": "string", "const": "replace"},
+              "confirmReplace": {
+                "type": "boolean",
+                "const": true,
+                "description": "Affirm only after the user explicitly confirms replacing the current Library."
+              }
+            }
+          }
+        ]
+      },
+      "ExportDownloadRequestUrl": {
+        "type": "string",
+        "maxLength": 80,
+        "format": "uri-reference",
+        "pattern": "^/api/v1/exports/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/download$",
+        "description": "Same-origin application URL for a protected POST. Its operation ID matches the completed export. This URL has no bearer authority."
+      },
+      "ExportDownloadAuthorization": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["transfer", "fileName", "contentType", "sizeBytes", "checksumSha256"],
+        "properties": {
+          "transfer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "expiresAt", "expiresInSeconds", "method"],
+            "properties": {
+              "url": {"$ref": "#/components/schemas/TransferUrl"},
+              "expiresAt": {"$ref": "#/components/schemas/Timestamp"},
+              "expiresInSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+              "method": {"type": "string", "const": "GET"}
+            },
+            "description": "Grant deadline is no later than five minutes from issuance or the artifact availability deadline, whichever comes first."
+          },
+          "fileName": {"type": "string", "const": "shelfstate-export.json"},
+          "contentType": {"type": "string", "const": "application/json"},
+          "sizeBytes": {"$ref": "#/components/schemas/TransferSizeBytes"},
+          "checksumSha256": {"$ref": "#/components/schemas/Sha256Base64"}
+        }
+      },
+      "ImportResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["library"],
+        "properties": {"library": {"$ref": "#/components/schemas/LibraryMetadata"}}
+      },
+      "ExportResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["downloadRequestUrl", "availableUntil"],
+        "properties": {
+          "downloadRequestUrl": {"$ref": "#/components/schemas/ExportDownloadRequestUrl"},
+          "availableUntil": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "The artifact is eligible for download before this server-authoritative deadline, typically about 24 hours after creation. Authorization also requires the matching owned export result and a currently available artifact."
+          }
+        }
+      },
+      "AsyncBookshelfDeletionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["library", "deletedBookshelfId", "destinationBookshelfId", "reassignedBookCount"],
+        "properties": {
+          "library": {"$ref": "#/components/schemas/LibraryMetadata"},
+          "deletedBookshelfId": {"$ref": "#/components/schemas/ResourceId"},
+          "destinationBookshelfId": {"$ref": "#/components/schemas/ResourceId"},
+          "reassignedBookCount": {"type": "integer", "minimum": 0, "maximum": 2000}
+        }
+      },
+      "OperationFieldIssue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code"],
+        "properties": {
+          "field": {
+            "type": "string",
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[A-Za-z][A-Za-z0-9]*(?:\\[[0-9]{1,4}\\])?(?:\\.[A-Za-z][A-Za-z0-9]*(?:\\[[0-9]{1,4}\\])?){0,3}$",
+            "description": "Allowlisted logical field path with optional zero-based array indices. Omit an unknown path. Never echo submitted field names or values."
+          },
+          "code": {"$ref": "#/components/schemas/FieldIssue/properties/code"}
+        }
+      },
+      "OperationFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message"],
+        "properties": {
+          "code": {"$ref": "#/components/schemas/Error/properties/code"},
+          "message": {"$ref": "#/components/schemas/Error/properties/message"},
+          "correlationId": {"$ref": "#/components/schemas/Error/properties/correlationId"},
+          "fieldIssues": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {"$ref": "#/components/schemas/OperationFieldIssue"}
+          }
+        },
+        "description": "Terminal sanitized failure in the shared error-envelope shape. Use bounded logical diagnostics for invalid import files. Do not expose private records, file contents, or internal errors.",
+        "oneOf": [
+          {"properties": {"code": {"const": "INVALID_IMPORT"}, "message": {"const": "The import file is invalid."}}},
+          {
+            "properties": {
+              "code": {"const": "UNSUPPORTED_IMPORT_VERSION"},
+              "message": {"const": "The import format version is unsupported."},
+              "fieldIssues": false
+            }
+          },
+          {
+            "properties": {
+              "code": {"const": "UPLOAD_INVALID"},
+              "message": {"const": "The uploaded file could not be verified."},
+              "fieldIssues": false
+            }
+          },
+          {
+            "properties": {
+              "code": {"const": "STALE_GENERATION"},
+              "message": {"const": "The active library has changed."},
+              "fieldIssues": false
+            }
+          },
+          {
+            "properties": {
+              "code": {"const": "STALE_LIBRARY_REVISION"},
+              "message": {"const": "The library snapshot has changed."},
+              "fieldIssues": false
+            }
+          },
+          {
+            "properties": {
+              "code": {"const": "LIBRARY_BUSY"},
+              "message": {"const": "A library operation is in progress."},
+              "fieldIssues": false
+            }
+          },
+          {
+            "properties": {
+              "code": {"const": "OPERATION_FAILED"},
+              "message": {"const": "The operation could not be completed."},
+              "fieldIssues": false
+            }
+          }
+        ]
+      },
+      "LibraryOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operationId", "kind", "state", "createdAt", "updatedAt", "expiresAt"],
+        "properties": {
+          "operationId": {"$ref": "#/components/schemas/UuidV4"},
+          "kind": {"type": "string", "enum": ["IMPORT", "EXPORT", "BOOKSHELF_DELETE"]},
+          "state": {"type": "string", "enum": ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED"]},
+          "createdAt": {"$ref": "#/components/schemas/Timestamp"},
+          "updatedAt": {"$ref": "#/components/schemas/Timestamp"},
+          "expiresAt": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Authoritative end of access to the status resource. Expired operations return the same 404 as missing operations."
+          },
+          "result": {"type": "object"},
+          "failure": {"$ref": "#/components/schemas/OperationFailure"}
+        },
+        "description": "An operation starts QUEUED, can enter RUNNING, and settles once as SUCCEEDED or FAILED. Execution retries do not regress state and terminal results are immutable. Expiry is enforced by the service.",
+        "oneOf": [
+          {"properties": {"state": {"enum": ["QUEUED", "RUNNING"]}, "result": false, "failure": false}},
+          {
+            "required": ["result"],
+            "properties": {"state": {"const": "SUCCEEDED"}, "failure": false},
+            "oneOf": [
+              {"properties": {"kind": {"const": "IMPORT"}, "result": {"$ref": "#/components/schemas/ImportResult"}}},
+              {"properties": {"kind": {"const": "EXPORT"}, "result": {"$ref": "#/components/schemas/ExportResult"}}},
+              {
+                "properties": {
+                  "kind": {"const": "BOOKSHELF_DELETE"},
+                  "result": {"$ref": "#/components/schemas/AsyncBookshelfDeletionResult"}
+                }
+              }
+            ]
+          },
+          {
+            "required": ["failure"],
+            "properties": {"state": {"const": "FAILED"}, "result": false},
+            "if": {"properties": {"kind": {"enum": ["EXPORT", "BOOKSHELF_DELETE"]}}},
+            "then": {
+              "properties": {
+                "failure": {
+                  "properties": {"code": {"not": {"enum": ["INVALID_IMPORT", "UNSUPPORTED_IMPORT_VERSION", "UPLOAD_INVALID"]}}}
+                }
+              }
+            }
+          }
+        ]
+      },
       "FieldIssue": {
         "type": "object",
         "additionalProperties": false,
@@ -1053,6 +1685,60 @@
       }
     },
     "responses": {
+      "TransferConflict": {
+        "description": "A standard Library conflict or a transfer state conflict. For an owned upload, UPLOAD_NOT_READY allows completing the reserved PUT and retrying the same import before acceptance. UPLOAD_ALREADY_USED means a different operation claimed it. UPLOAD_GRANT_CLOSED means replay cannot extend or reopen an upload grant. For an owned export, EXPORT_NOT_READY means consult operation status before requesting a download.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {"$ref": "#/components/responses/Conflict/content/application~1json/schema"},
+                {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Error"},
+                    {
+                      "oneOf": [
+                        {
+                          "properties": {
+                            "code": {"const": "UPLOAD_NOT_READY"},
+                            "message": {"const": "The upload is not ready."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "UPLOAD_ALREADY_USED"},
+                            "message": {"const": "The upload has already been used."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "UPLOAD_GRANT_CLOSED"},
+                            "message": {"const": "The upload authorization is no longer available."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "EXPORT_NOT_READY"},
+                            "message": {"const": "The export is not ready for download."},
+                            "fieldIssues": false
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "example": {"code": "UPLOAD_NOT_READY", "message": "The upload is not ready."}
+          }
+        }
+      },
       "BadRequest": {
         "description": "Malformed input, validation failure, or invalid or out-of-scope cursor",
         "headers": {

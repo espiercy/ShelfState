@@ -28,7 +28,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library contract checkpoint](#wp-016-core-library-contract-checkpoint). |
+| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library](#wp-016-core-library-contract-checkpoint) and [transfer and operation](#wp-016-transfer-and-operation-contract-checkpoint) checkpoints. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -49,15 +49,35 @@ The library response page size defaults to 25 and is capped at 50. Cursors bind 
 library revision and query. A continuation conflict requires discarding the partial snapshot and starting again.
 The [WP-015 working limits](#wp-015-library-domain-checkpoint) still govern fields and command size.
 
-The v1.0.0 OpenAPI entry point has SHA-256 `27291be3c24db5c9b172c137340791fb82a679ef7cc5c2c75a19a2f39d91fc27`.
+The owner accepted this slice at `ae807dc`. The v1.0.0 OpenAPI entry point at that commit has SHA-256
+`27291be3c24db5c9b172c137340791fb82a679ef7cc5c2c75a19a2f39d91fc27`.
 Eight local contract checks and the deployed-auth OpenAPI regression passed. OpenAPI 3.1 validation passed on
 both documents. Draft 2020-12 validation accepted 23 examples and rejected 12 invalid payloads. Independent
 review findings were corrected by binding idempotency replay to all semantic inputs and capping the
 synchronous delete response at 96 reassignments. Matching authorized replays return the original result
 even after the target has been deleted.
 
-Remaining WP-016 families cover transfers, imports and exports, operation status, invitation administration,
-account self-service and administrative lifecycle, and persisted-library migration.
+## WP-016 transfer and operation contract checkpoint
+
+| Surface | Contract |
+|---|---|
+| Import upload authorization | `POST /api/v1/imports/uploads` returns a staged upload ID and a create-only PUT grant for the exact JSON length and SHA-256. Grant retries retain the original deadline. The staged object stays in place until outstanding PUT grants expire. |
+| Import and export initiation | `POST /api/v1/imports` binds an owned upload and the expected Library generation and revision to a confirmed replace or an explicit merge strategy. The backend validates before staging. `POST /api/v1/exports` schedules a complete logical export and checks snapshot coherence before publishing. Both return the owned `202` operation receipt and require idempotency. |
+| Export download authorization | `POST /api/v1/exports/{operationId}/download` issues a short-lived GET grant only for an available, successful owned export. Grant and direct download responses use `no-store`. The status resource carries only the same-origin authorization route. |
+| Operation status | `GET /api/v1/operations/{operationId}` reports `QUEUED`, `RUNNING`, `SUCCEEDED`, or `FAILED` with a bounded result or sanitized failure where applicable. Pollers back off while pending. Expired, absent, and foreign resources share one `404`. No operation list is needed for this flow. |
+
+Transfer grants last at most five minutes and use a working file ceiling of 128 MiB. The short grant deadline
+and roughly 24-hour artifact retention are separate. WP-028 verifies the actual transfer controls, and WP-040
+calibrates the working bounds against the largest supported Library.
+
+The v1.1.0 OpenAPI entry point has SHA-256 `eb3c134809ce568ba1d8d861a7684fe637134c0daa030483e878c1152660e405`.
+All five focused checks passed. OpenAPI 3.1 validation passed, and Draft 2020-12 validation accepted 14 new
+examples and rejected 22 invalid payloads. All 14 accepted path items and 60 accepted components match
+`ae807dc`. The independent review resolved the outstanding-grant cleanup guard, direct download caching,
+validation before import staging, and the final export snapshot check.
+
+Remaining WP-016 families cover invitation administration, account self-service and administrative lifecycle,
+and persisted-library migration.
 
 ## WP-015 Library domain checkpoint
 

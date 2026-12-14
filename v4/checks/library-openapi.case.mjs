@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import health from "../backend/health.cjs";
@@ -23,10 +24,19 @@ const shelvesPath = "/api/v1/bookshelves";
 const shelfPath = "/api/v1/bookshelves/{bookshelfId}";
 const deletionPath = `${shelfPath}/delete`;
 const healthPath = "/api/v1/health";
+const uploadPath = "/api/v1/imports/uploads";
+const importsPath = "/api/v1/imports";
+const exportsPath = "/api/v1/exports";
+const downloadPath = "/api/v1/exports/{operationId}/download";
+const operationsPath = "/api/v1/operations/{operationId}";
 const inventory = {
   [libraryPath]: ["get", "put"], [booksPath]: ["get", "post"], [bookPath]: ["get", "patch", "delete"],
   [shelvesPath]: ["get", "post"], [shelfPath]: ["get", "patch"], [deletionPath]: ["post"],
 };
+const asyncInventory = {
+  [uploadPath]: ["post"], [importsPath]: ["post"], [exportsPath]: ["post"], [downloadPath]: ["post"], [operationsPath]: ["get"],
+};
+const libraryAndAsyncInventory = { ...inventory, ...asyncInventory };
 
 function reference(target, source = rootName) {
   const [file = "", fragment] = target.split("#");
@@ -59,24 +69,24 @@ function declaredParameters(path, method) {
 
 test("the OpenAPI 3.1 documents parse, references resolve, and explicit route inventories match", () => {
   assert.equal(spec.openapi, "3.1.0");
-  assert.equal(spec.info.version, "1.0.0");
+  assert.equal(spec.info.version, "1.1.0");
   for (const [source, document] of Object.entries(documents)) checkReferences(document, source);
   assert.deepEqual(spec.servers, auth.servers);
   assert.deepEqual(spec.servers, [{ url: APPLICATION_ORIGIN }]);
-  assert.deepEqual(new Set(Object.keys(spec.paths)), new Set([healthPath, ...Object.keys(auth.paths), ...Object.keys(inventory)]));
+  assert.deepEqual(new Set(Object.keys(spec.paths)), new Set([healthPath, ...Object.keys(auth.paths), ...Object.keys(libraryAndAsyncInventory)]));
 
   const operationIds = new Set();
   for (const [path, definition] of Object.entries(spec.paths)) {
     const pathItem = definition.$ref ? reference(definition.$ref) : definition;
     const methods = Object.keys(pathItem).filter((key) => key !== "parameters");
-    assert.deepEqual(new Set(methods), new Set(inventory[path] ?? Object.keys(auth.paths[path] ?? { get: {} })));
+    assert.deepEqual(new Set(methods), new Set(libraryAndAsyncInventory[path] ?? Object.keys(auth.paths[path] ?? { get: {} })));
     for (const method of methods) {
       const endpoint = pathItem[method];
       assert.match(endpoint.operationId, /^[a-z][A-Za-z0-9]+$/);
       assert.ok(!operationIds.has(endpoint.operationId), endpoint.operationId);
       operationIds.add(endpoint.operationId);
       assert.ok(Object.keys(endpoint.responses).some((code) => /^2\d\d$|^303$/.test(code)));
-      if (inventory[path]) {
+      if (libraryAndAsyncInventory[path]) {
         const inputs = declaredParameters(path, method);
         assert.equal(new Set(inputs.map(({ in: location, name }) => `${location}:${name}`)).size, inputs.length);
         assert.deepEqual(inputs.filter((input) => input.in === "path").map(({ name, required }) => [name, required]),
@@ -84,7 +94,7 @@ test("the OpenAPI 3.1 documents parse, references resolve, and explicit route in
       }
     }
   }
-  assert.equal(operationIds.size, 20);
+  assert.equal(operationIds.size, 25);
 });
 
 test("the consolidated document preserves the deployed auth operations and public health response", async () => {
@@ -261,4 +271,141 @@ test("pagination is bounded and structural deletion returns an atomic result or 
   assert.equal(example.statusUrl, `/api/v1/operations/${example.operationId}`);
   assert.match(example.statusUrl, new RegExp(schemas.OperationStatusUrl.pattern));
   assert.equal(reference(deletion[202].headers.Location.$ref), spec.components.headers.OperationLocation);
+});
+
+test("transfer and operation routes require owner sessions and apply CSRF and replay protections", () => {
+  const needsKey = new Set([uploadPath, importsPath, exportsPath]);
+  const hasBody = new Set([uploadPath, importsPath]);
+  const hasLookup = new Set([importsPath, downloadPath, operationsPath]);
+  const successStatus = { [uploadPath]: 200, [importsPath]: 202, [exportsPath]: 202, [downloadPath]: 200, [operationsPath]: 200 };
+  for (const [path, [method]] of Object.entries(asyncInventory)) {
+    const endpoint = operation(path, method);
+    const inputs = declaredParameters(path, method);
+    const unsafe = method === "post";
+    assert.deepEqual(endpoint.security, [unsafe ? { applicationSession: [], sessionCsrf: [] } : { applicationSession: [] }]);
+    assert.equal(inputs.includes(reference(parameters.Origin.$ref)), unsafe);
+    assert.equal(inputs.includes(parameters.IdempotencyKey), needsKey.has(path));
+    assert.ok(inputs.includes(parameters.ClientBuild));
+    assert.ok(inputs.every((input) => input.in !== "query"));
+    assert.equal(endpoint.requestBody !== undefined, hasBody.has(path));
+    if (endpoint.requestBody) {
+      assert.equal(endpoint.requestBody.required, true);
+      assert.deepEqual(Object.keys(endpoint.requestBody.content), [json]);
+      assert.equal(endpoint.requestBody["x-maxBodyBytes"], 4096);
+    }
+    assert.equal(endpoint.responses[403] !== undefined, unsafe);
+    assert.equal(endpoint.responses[415] !== undefined, hasBody.has(path));
+    assert.equal(endpoint.responses[404] !== undefined, hasLookup.has(path));
+    if (endpoint.responses[404]) assert.equal(reference(endpoint.responses[404].$ref), responses.NotFound);
+    for (const [status, name] of [[400, "BadRequest"], [401, "Unauthorized"], [429, "TooManyRequests"], [503, "Unavailable"]]) {
+      assert.equal(reference(endpoint.responses[status].$ref), responses[name]);
+    }
+    assert.equal(reference(endpoint.responses[429].$ref).headers["Retry-After"].$ref, "#/components/headers/RetryAfter");
+    assert.deepEqual(Object.keys(endpoint.responses).filter((status) => status.startsWith("2")), [String(successStatus[path])]);
+    for (const entry of Object.values(endpoint.responses)) {
+      const reply = entry.$ref ? reference(entry.$ref) : entry;
+      assert.equal(reply.headers["Cache-Control"].$ref, "#/components/headers/NoStore");
+      assert.deepEqual(Object.keys(reply.content), [json]);
+    }
+  }
+  const transferConflict = responses.TransferConflict.content[json].schema.oneOf;
+  assert.equal(reference(transferConflict[0].$ref), responses.Conflict.content[json].schema);
+  assert.equal(reference(transferConflict[1].allOf[0].$ref), schemas.Error);
+});
+
+test("transfer grants describe one bounded HTTPS action and expose only the authorized grant and file metadata", () => {
+  const upload = operation(uploadPath, "post");
+  const metadata = upload.requestBody.content[json].example;
+  const uploadReply = upload.responses[200];
+  const downloadReply = operation(downloadPath, "post").responses[200];
+  const uploadExample = uploadReply.content[json].examples.upload.value;
+  const downloadExample = downloadReply.content[json].examples.download.value;
+  const sample = "{}\n";
+  assert.equal(reference(upload.requestBody.content[json].schema.$ref), schemas.CreateImportUpload);
+  assert.equal(schemas.CreateImportUpload.additionalProperties, false);
+  assert.deepEqual(schemas.CreateImportUpload.required, ["contentType", "sizeBytes", "checksumSha256"]);
+  assert.equal(metadata.sizeBytes, Buffer.byteLength(sample));
+  assert.equal(metadata.checksumSha256, createHash("sha256").update(sample).digest("base64"));
+  assert.equal(schemas.TransferSizeBytes.minimum, 1);
+  assert.equal(schemas.TransferSizeBytes.maximum, 128 * 1024 * 1024);
+  assert.equal(uploadExample.headers["Content-Type"], json);
+  assert.equal(uploadExample.headers["If-None-Match"], "*");
+  assert.equal(uploadExample.headers["x-amz-checksum-sha256"], metadata.checksumSha256);
+  assert.equal(downloadExample.fileName, "shelfstate-export.json");
+  assert.equal(downloadExample.checksumSha256, metadata.checksumSha256);
+  for (const [reply, method, example, component, fields] of [
+    [uploadReply, "PUT", uploadExample, schemas.ImportUploadAuthorization, ["uploadId", "availableUntil", "transfer", "headers"]],
+    [downloadReply, "GET", downloadExample, schemas.ExportDownloadAuthorization, ["transfer", "fileName", "contentType", "sizeBytes", "checksumSha256"]],
+  ]) {
+    assert.equal(reference(reply.content[json].schema.$ref), component);
+    assert.equal(component.additionalProperties, false);
+    assert.deepEqual(Object.keys(component.properties), fields);
+    assert.deepEqual(Object.keys(example), fields);
+    assert.equal(reference(reply.headers["Referrer-Policy"].$ref).schema.const, "no-referrer");
+    assert.equal(reply.headers.Location, undefined);
+    assert.equal(component.properties.transfer.additionalProperties, false);
+    assert.equal(component.properties.transfer.properties.expiresInSeconds.maximum, 300);
+    assert.equal(component.properties.transfer.properties.method.const, method);
+    assert.equal(example.transfer.method, method);
+    const url = new URL(example.transfer.url);
+    assert.equal(url.protocol, "https:");
+    assert.ok(url.hostname.endsWith(".example.invalid"));
+    assert.equal(url.search, "");
+  }
+  assert.ok(Date.parse(uploadExample.transfer.expiresAt) <= Date.parse(uploadExample.availableUntil));
+});
+
+test("import requires an explicit mode, matching snapshot preconditions and mode-specific choices", () => {
+  const { schema, examples } = operation(importsPath, "post").requestBody.content[json];
+  assert.equal(reference(schema.$ref), schemas.StartLibraryImport);
+  assert.equal(schemas.StartLibraryImport.oneOf.length, 2);
+  const baseFields = ["uploadId", "expectedGeneration", "expectedLibraryRevision", "mode"];
+  for (const [mode, field] of [["merge", "conflictStrategy"], ["replace", "confirmReplace"]]) {
+    const branch = schemas.StartLibraryImport.oneOf.find((candidate) => candidate.properties.mode.const === mode);
+    const fields = [...baseFields, field];
+    assert.equal(branch.additionalProperties, false);
+    assert.deepEqual(branch.required, fields);
+    assert.deepEqual(Object.keys(branch.properties), fields);
+    assert.deepEqual(Object.keys(examples[mode].value), fields);
+    assert.equal(reference(branch.properties.expectedGeneration.$ref), schemas.GenerationId);
+    assert.equal(reference(branch.properties.expectedLibraryRevision.$ref), schemas.Revision);
+    if (mode === "merge") assert.deepEqual(branch.properties[field].enum, ["keep-current", "use-imported"]);
+    if (mode === "replace") assert.equal(branch.properties[field].const, true);
+  }
+});
+
+test("async command receipts and operation status distinguish pending, success and safe failure", () => {
+  for (const path of [importsPath, exportsPath, deletionPath]) {
+    const reply = operation(path, "post").responses[202];
+    assert.equal(reference(reply.content[json].schema.$ref), schemas.OperationAccepted);
+    assert.equal(reference(reply.headers.Location.$ref), spec.components.headers.OperationLocation);
+    const { operationId, statusUrl } = reply.content[json].example;
+    assert.equal(statusUrl, operationsPath.replace("{operationId}", operationId));
+  }
+  const reply = operation(operationsPath, "get").responses[200];
+  assert.equal(reference(reply.headers["Retry-After"].$ref), spec.components.headers.RetryAfter);
+  assert.equal(reference(reply.content[json].schema.$ref), schemas.LibraryOperation);
+  assert.equal(schemas.LibraryOperation.additionalProperties, false);
+  assert.deepEqual(schemas.LibraryOperation.properties.state.enum, ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED"]);
+  const [pending, succeeded, failed] = schemas.LibraryOperation.oneOf;
+  assert.equal(pending.properties.result, false);
+  assert.equal(pending.properties.failure, false);
+  assert.equal(succeeded.properties.failure, false);
+  assert.deepEqual(succeeded.required, ["result"]);
+  assert.equal(failed.properties.result, false);
+  assert.deepEqual(failed.required, ["failure"]);
+  assert.equal(schemas.AsyncBookshelfDeletionResult.properties.reassignedBookCount.maximum, LIBRARY_LIMITS.books);
+  assert.deepEqual(Object.keys(schemas.OperationFailure.properties), Object.keys(schemas.Error.properties));
+  assert.equal(schemas.OperationFailure.properties.fieldIssues.maxItems, schemas.Error.properties.fieldIssues.maxItems);
+  const examples = reply.content[json].examples;
+  const completed = examples.exportSucceeded.value;
+  assert.equal(completed.result.downloadRequestUrl, downloadPath.replace("{operationId}", completed.operationId));
+  for (const { value } of Object.values(examples)) {
+    assert.ok(!JSON.stringify(value).includes("https://"));
+  }
+  const issue = examples.importFailed.value.failure.fieldIssues[0];
+  assert.match(issue.field, new RegExp(schemas.OperationFieldIssue.properties.field.pattern));
+  for (const name of ["ExportResult", "ImportResult", "AsyncBookshelfDeletionResult", "OperationFailure"]) {
+    assert.equal(schemas[name].additionalProperties, false);
+  }
 });

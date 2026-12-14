@@ -21,17 +21,23 @@ Detailed package rules remain in
 | WP-012 | **Complete and accepted by the owner.** See the [deployment and functional acceptance record](#wp-012-final-acceptance). |
 | WP-013 and Milestone 2 | **WP-013 accepted with exceptions. Milestone 2 complete with the recorded exceptions.** See the [final human acceptance](#wp-013-final-human-acceptance). |
 | WP-014 | **Complete and accepted by the owner.** See the [Library persistence acceptance record](#wp-014-final-human-acceptance). |
+| WP-015 | **Complete and accepted by the owner.** See the [Library domain checkpoint](#wp-015-library-domain-checkpoint). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-015 — Library domain schemas and bookshelf invariants](V4_IMPLEMENTATION_PLAN.md#wp-015--library-domain-schemas-and-bookshelf-invariants). See the [local domain checkpoint](#wp-015-library-domain-checkpoint). |
-| Repository baseline | The owner-scoped Library repository at `5b06404` and the Library infrastructure at `661dbea` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
+| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). The first slice covers common contracts and core Library resources. |
+| Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
 ## WP-015 Library domain checkpoint
+
+The owner gave final human acceptance to `2df70cf` on 2026-12-14. The owner accepted all 30 focused checks,
+including the 128 seeded property cases and the independently reviewed correction to Unicode case equivalence.
+The bounds below are working limits. WP-040 owns production-scale calibration, and WP-021 checks whether
+each complete in-place shelf deletion fits the transaction limits.
 
 | Rule | Repository implementation |
 |---|---|

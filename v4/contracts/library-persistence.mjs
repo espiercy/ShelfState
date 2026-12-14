@@ -18,12 +18,20 @@ function uuid(value, name, pattern = UUID_V4) {
   return value;
 }
 
+export function validateLibraryGenerationId(value) {
+  return uuid(value, "library generation");
+}
+
+export function validateLibraryResourceId(value, name = "library resource ID") {
+  return uuid(value, name, RESOURCE_UUID);
+}
+
 export function libraryPartitionKey(userId) {
   return `${LIBRARY_OWNER_KEY_PREFIX}${uuid(userId, "library owner")}`;
 }
 
 export function libraryGenerationPrefix(generationId) {
-  return `GEN#${uuid(generationId, "library generation")}#`;
+  return `GEN#${validateLibraryGenerationId(generationId)}#`;
 }
 
 export function libraryGenerationKey(generationId) {
@@ -31,11 +39,11 @@ export function libraryGenerationKey(generationId) {
 }
 
 export function libraryBookKey(generationId, bookId) {
-  return `${libraryGenerationPrefix(generationId)}BOOK#${uuid(bookId, "book ID", RESOURCE_UUID)}`;
+  return `${libraryGenerationPrefix(generationId)}BOOK#${validateLibraryResourceId(bookId, "book ID")}`;
 }
 
 export function libraryBookshelfKey(generationId, bookshelfId) {
-  return `${libraryGenerationPrefix(generationId)}SHELF#${uuid(bookshelfId, "bookshelf ID", RESOURCE_UUID)}`;
+  return `${libraryGenerationPrefix(generationId)}SHELF#${validateLibraryResourceId(bookshelfId, "bookshelf ID")}`;
 }
 
 export function libraryIdempotencyKey(operationType, requestKey) {
@@ -52,7 +60,7 @@ export function libraryOperationKey(operationId) {
   return `OPERATION#${uuid(operationId, "library operation ID")}`;
 }
 
-function assertTimestamp(value) {
+export function assertLibraryTimestamp(value) {
   if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
     || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) {
     throw new TypeError("Invalid library UTC timestamp.");
@@ -79,7 +87,7 @@ export function parseLibraryControl(item, pk) {
   const fence = item.activeOperation;
   libraryOperationKey(fence?.operationId);
   uuid(fence.attemptId, "library operation attempt ID");
-  assertTimestamp(fence.expiresAt);
+  assertLibraryTimestamp(fence.expiresAt);
   if (fence.sourceGeneration !== item.activeGeneration || fence.sourceLibraryRevision !== item.libraryRevision) {
     throw new TypeError("Library operation fence does not match CONTROL.");
   }
@@ -89,7 +97,7 @@ export function parseLibraryControl(item, pk) {
 export function createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt }) {
   libraryOperationKey(operationId);
   uuid(attemptId, "library operation attempt ID");
-  assertTimestamp(createdAt);
+  assertLibraryTimestamp(createdAt);
   return Object.freeze({
     pk, sk: libraryGenerationKey(generationId), itemType: LIBRARY_ITEM_TYPES.GENERATION,
     contractVersion: LIBRARY_CONTRACT_VERSION, generationId, operationId, attemptId, createdAt,
@@ -107,14 +115,14 @@ export function parseLibraryGenerationItem(item, pk, generationId) {
     const sk = isBook ? libraryBookKey(generationId, item.id) : libraryBookshelfKey(generationId, item.id);
     assertItem(item, { pk, sk }, type);
     assertLibraryRevision(item.entityRevision);
-    assertTimestamp(item.updatedAt);
+    assertLibraryTimestamp(item.updatedAt);
     if (item.updatedAt < item.createdAt) throw new TypeError("Library item update predates creation.");
-    if (isBook) uuid(item.bookshelfId, "bookshelf ID", RESOURCE_UUID);
+    if (isBook) validateLibraryResourceId(item.bookshelfId, "bookshelf ID");
     if (Object.hasOwn(item, "bookIds")) throw new TypeError("Library items cannot store reverse book membership.");
   } else {
     throw new TypeError("Unexpected library generation item type.");
   }
   if (item.generationId !== generationId) throw new TypeError("Library item has the wrong generation.");
-  assertTimestamp(item.createdAt);
+  assertLibraryTimestamp(item.createdAt);
   return Object.freeze({ ...item });
 }

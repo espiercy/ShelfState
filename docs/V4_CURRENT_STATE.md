@@ -27,9 +27,25 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-015 — Library domain schemas and bookshelf invariants](V4_IMPLEMENTATION_PLAN.md#wp-015--library-domain-schemas-and-bookshelf-invariants). The first slice is repository-only. |
+| Active package | [WP-015 — Library domain schemas and bookshelf invariants](V4_IMPLEMENTATION_PLAN.md#wp-015--library-domain-schemas-and-bookshelf-invariants). See the [local domain checkpoint](#wp-015-library-domain-checkpoint). |
 | Repository baseline | The owner-scoped Library repository at `5b06404` and the Library infrastructure at `661dbea` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-015 Library domain checkpoint
+
+| Rule | Repository implementation |
+|---|---|
+| Book fields | Nonblank title and author. Integer pages from 1 to 100,000 for new input and integer progress from 0 through pages. One of the five reading statuses. Optional ISBN and category text, plain-text notes, classification, and calendar-valid dates. Omitted optional text defaults to empty and omitted dates default to null. |
+| Identity and authority | Server-generated UUID v4, timestamps, and entity revisions. Flat command allowlists exclude ownership, role, stored generation/revision, default flag, and reverse membership. Every command checks the expected active generation. Existing-entity commands also check the expected entity revision. |
+| Shelf names and default | Trim display names. Compare NFC-normalized names using locale-independent lowercase and Unicode simple case equivalence. Require exactly one explicit default. Ordinary commands cannot rename or delete it. A historical display name can be preserved. |
+| Relationships | A Book has one `bookshelfId` that resolves within the authoritative owner snapshot. Moving a Book preserves its identifier. A pure shelf-deletion plan accounts for all affected Books and directs them to the default shelf. |
+| Compatibility | The separate legacy Book normalizer preserves valid IDs and bounded fractional page counts, converts valid instants to UTC, and applies the documented legacy date and schema-1 classification rules. Existing fractional values survive edits to other fields. Version-specific shelf and membership conversion belongs to import. |
+| Working limits | 16 KiB per command, 512 bytes each for title and author, 8 KiB for notes, 64 bytes for ISBN, and 128 bytes each for category and shelf name. A snapshot allows 2,000 Books and 200 Bookshelves. A delete affecting over 96 Books produces a generation-fallback plan. Production bounds and storage-fit checks remain in their planned work packages. |
+
+The default shelf checks follow frozen V3.9 `src/app/script.js` (`renameBookshelf` and `animateBookshelfDelete`). The compatibility tests use the [V3 export field matrix](V3_EXPORT_COMPATIBILITY.md).
+
+All 30 focused checks passed with `node --test v4/checks/library-domain.case.mjs v4/checks/library-persistence.case.mjs v4/checks/package-boundary.case.mjs`.
+The domain suite includes 128 reproducible generated cases using seed `0x015cafe`. Independent review found a Unicode case collision gap covered by the corrected name key and a focused regression test.
 
 ## WP-014 final human acceptance
 

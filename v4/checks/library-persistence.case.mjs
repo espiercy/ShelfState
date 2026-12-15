@@ -58,12 +58,12 @@ test("library key contracts preserve legacy UUID text and separate every item fa
   assert.equal(shelf.sk, `GEN#${SOURCE}#SHELF#${SHELF}`);
   assert.equal(libraryGenerationKey(SOURCE), `GEN#${SOURCE}#META`);
   assert.equal(libraryOperationKey(OPERATION), `OPERATION#${OPERATION}`);
-  const requestKey = "client#request";
+  const requestKey = "client-request";
   const first = libraryIdempotencyKey("book.create", requestKey);
   assert.match(first, /^IDEMPOTENCY#book\.create#[0-9a-f]{64}$/);
   assert.equal(first, libraryIdempotencyKey("book.create", requestKey));
   assert.notEqual(first, libraryIdempotencyKey("shelf.create", requestKey));
-  assert.notEqual(first, libraryIdempotencyKey("book.create", "client#other"));
+  assert.notEqual(first, libraryIdempotencyKey("book.create", "client-other"));
   assert.throws(() => libraryBookKey(SOURCE + "#CONTROL", BOOK), /generation/);
   assert.throws(() => libraryBookshelfKey(SOURCE, "USER#other"), /bookshelf ID/);
 });

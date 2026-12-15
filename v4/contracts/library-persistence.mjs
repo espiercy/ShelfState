@@ -8,6 +8,7 @@ export const LIBRARY_ITEM_TYPES = Object.freeze({
   GENERATION: "LibraryGeneration",
   BOOK: "Book",
   BOOKSHELF: "Bookshelf",
+  IDEMPOTENCY: "Idempotency",
 });
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -50,7 +51,7 @@ export function libraryIdempotencyKey(operationType, requestKey) {
   if (typeof operationType !== "string" || !/^[a-z][a-z0-9.-]{0,63}$/.test(operationType)) {
     throw new TypeError("Invalid library idempotency operation scope.");
   }
-  if (typeof requestKey !== "string" || !/^[\x21-\x7e]{1,128}$/.test(requestKey)) {
+  if (typeof requestKey !== "string" || !/^[A-Za-z0-9._~-]{1,128}$/.test(requestKey)) {
     throw new TypeError("Invalid library idempotency request key.");
   }
   return `IDEMPOTENCY#${operationType}#${createHash("sha256").update(requestKey).digest("hex")}`;

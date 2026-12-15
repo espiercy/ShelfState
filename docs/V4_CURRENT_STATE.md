@@ -29,9 +29,40 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). The first slice establishes the local protocol foundation. |
+| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). See the [request identity checkpoint](#wp-017-request-identity-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-017 request identity checkpoint
+
+The protocol validates the WP-016 idempotency key alphabet and its 1–128 character bound. It scopes the hashed key
+by server-authenticated owner and operation type. Fingerprint version 1 uses SHA-256 over canonical semantic JSON.
+It includes the operation, exact target ID, normalized content and optimistic preconditions. Object keys are sorted,
+array order is retained, and the input is bounded to 32 KiB, eight levels of nesting and 1,024 values. Command
+validation and authorization run before request identification. Each replay uses the current authenticated principal.
+
+| Observed record | Protocol decision |
+|---|---|
+| Absent | A new conditional claim may begin. |
+| Live, different fingerprint | `IDEMPOTENCY_CONFLICT`, regardless of progress. |
+| Live, matching claim in progress | In progress with one-second retry guidance. |
+| Live, matching terminal record | Return the original safe result metadata or bounded terminal error code. |
+| Expired | Return the expired claim reference for conditional replacement. Replay protection ends at the server deadline, independent of cleanup. |
+
+Version 1 records carry a server claim ID, creation and expiry times, fingerprint version and digest, state,
+and a terminal timestamp and result when settled. The working replay window is 24 hours from the claim.
+Clients should retry only within that window. A late retry can be treated as new work even when cleanup already
+removed the expired row. The derived cleanup timestamp does not authorize replay or execution. Result metadata contains resource or operation
+references, a no-content marker, or a predefined error code. A resource reference must reproduce the committed result
+through a stable receipt or reconstruction from the matching validated input and committed metadata. Use a terminal
+error only when the failure is definitive. Superseded claims cannot settle.
+
+All 30 focused protocol and Library regression checks passed. Independent review found no blocking defects and
+clarified the guarantee for retries after expiry.
+
+WP-017 still needs the conditional DynamoDB implementation, atomic coupling to a synthetic command, and real-DynamoDB
+concurrency, cancellation and replay verification. The adapter must condition writes on the live claim identity and
+deadline and condition replacement on the observed expired claim. API integration will document the in-progress reply.
 
 ## WP-016 core Library contract checkpoint
 

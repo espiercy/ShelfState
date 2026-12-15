@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-14. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-15. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -28,7 +28,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library](#wp-016-core-library-contract-checkpoint) and [transfer and operation](#wp-016-transfer-and-operation-contract-checkpoint) checkpoints. |
+| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library](#wp-016-core-library-contract-checkpoint), [transfer and operation](#wp-016-transfer-and-operation-contract-checkpoint), and [account and administration](#wp-016-account-and-administration-contract-checkpoint) checkpoints. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -70,14 +70,35 @@ Transfer grants last at most five minutes and use a working file ceiling of 128 
 and roughly 24-hour artifact retention are separate. WP-028 verifies the actual transfer controls, and WP-040
 calibrates the working bounds against the largest supported Library.
 
-The v1.1.0 OpenAPI entry point has SHA-256 `eb3c134809ce568ba1d8d861a7684fe637134c0daa030483e878c1152660e405`.
+The owner accepted this slice at `2088bec`. The v1.1.0 OpenAPI entry point at that commit has SHA-256
+`eb3c134809ce568ba1d8d861a7684fe637134c0daa030483e878c1152660e405`.
 All five focused checks passed. OpenAPI 3.1 validation passed, and Draft 2020-12 validation accepted 14 new
 examples and rejected 22 invalid payloads. All 14 accepted path items and 60 accepted components match
 `ae807dc`. The independent review resolved the outstanding-grant cleanup guard, direct download caching,
 validation before import staging, and the final export snapshot check.
 
-Remaining WP-016 families cover invitation administration, account self-service and administrative lifecycle,
-and persisted-library migration.
+## WP-016 account and administration contract checkpoint
+
+| Surface | Contract |
+|---|---|
+| Account self-service | `GET /api/v1/account` returns the active owner's minimal metadata and account revision. Existing auth routes handle session self-service, and the owner-scoped export route handles Library portability. |
+| Deletion and recovery | `POST /api/v1/account/deletion` requires explicit confirmation, the current account revision and fresh authentication. It invalidates existing sessions and returns the pending request and server deadline after entering the approximately seven-day grace period. Recovery uses the approved Cognito callback and existing cookie transport. The recovery-only session permits only the pending-request read and confirmed `POST /api/v1/account/deletion/cancel`. Cancellation checks the bound request through commit. The owner signs in again afterward. |
+| Invitation and account administration | Current ADMIN may create, list and revoke verified-email invitations and read bounded account metadata. Paged reads use administrator-bound cursors. Enable and disable are conditional on the target's revision and state. Disablement revokes access immediately. Enablement restores eligibility without reviving prior sessions. |
+| Registration and roles | Current ADMIN may read or conditionally change the server registration mode between `INVITE_ONLY` and `CLOSED`. The service also enforces it at first-account provisioning. ADMIN bootstrap and role changes follow the [controlled privileged procedure](V4_ARCHITECTURE.md#103-admin-authorization). Public signup remains unavailable. |
+
+Every account and administrative mutation requires the corresponding session, exact Origin, session-bound CSRF,
+fresh proof within five minutes, and an idempotency key. The replay path checks current authorization before
+returning a result. Deletion replays preserve newer session cookies. Cognito tokens stay server-side, and the
+recovery session identifier uses the existing HttpOnly cookie. Administrative metadata excludes login attributes,
+session state and Library content. The working invitation lifetime is one minute to seven days.
+
+The v1.2.0 OpenAPI entry point has SHA-256 `b32f6d9f461d1de5121456289c5f88c0bc58b1a00b53bc01211a03f539b6d135`.
+All six focused checks passed. OpenAPI 3.1 validation passed, and Draft 2020-12 validation accepted 20 new
+examples and rejected 30 invalid payloads. All 19 accepted path items and 77 accepted components match
+`2088bec`. Independent review tightened transaction-bound recovery freshness, authorization before replay,
+cookie preservation on replay, and registration enforcement at the provisioning commit.
+
+Persisted-library migration remains the final WP-016 endpoint family.
 
 ## WP-015 Library domain checkpoint
 

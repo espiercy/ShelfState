@@ -5,7 +5,8 @@ import test from "node:test";
 import health from "../backend/health.cjs";
 import { createLibraryDomain } from "../backend/domain/library.mjs";
 import { BOOK_FIELDS, LIBRARY_LIMITS, decodeLibraryCommandJson } from "../backend/domain/library-schema.mjs";
-import { APPLICATION_ORIGIN, CSRF_HEADER, CSRF_COOKIE, SESSION_COOKIE } from "../contracts/oauth.mjs";
+import { ACCOUNT_ROLES, ACCOUNT_STATUSES, FRESH_AUTH_MILLISECONDS, normalizeInvitationEmail } from "../contracts/identity-session.mjs";
+import { APPLICATION_ORIGIN, CALLBACK_PATH, CSRF_HEADER, CSRF_COOKIE, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE } from "../contracts/oauth.mjs";
 
 const rootName = "./api.openapi.json";
 const authName = "./oauth.openapi.json";
@@ -29,6 +30,17 @@ const importsPath = "/api/v1/imports";
 const exportsPath = "/api/v1/exports";
 const downloadPath = "/api/v1/exports/{operationId}/download";
 const operationsPath = "/api/v1/operations/{operationId}";
+const accountPath = "/api/v1/account";
+const accountDeletionPath = `${accountPath}/deletion`;
+const deletionRecoveryPath = `${accountDeletionPath}/recovery`;
+const cancelDeletionPath = `${accountDeletionPath}/cancel`;
+const adminInvitationsPath = "/api/v1/admin/invitations";
+const adminInvitationPath = `${adminInvitationsPath}/{invitationId}`;
+const adminAccountsPath = "/api/v1/admin/accounts";
+const adminAccountPath = `${adminAccountsPath}/{userId}`;
+const disableAccountPath = `${adminAccountPath}/disable`;
+const enableAccountPath = `${adminAccountPath}/enable`;
+const registrationModePath = "/api/v1/admin/registration-mode";
 const inventory = {
   [libraryPath]: ["get", "put"], [booksPath]: ["get", "post"], [bookPath]: ["get", "patch", "delete"],
   [shelvesPath]: ["get", "post"], [shelfPath]: ["get", "patch"], [deletionPath]: ["post"],
@@ -36,7 +48,13 @@ const inventory = {
 const asyncInventory = {
   [uploadPath]: ["post"], [importsPath]: ["post"], [exportsPath]: ["post"], [downloadPath]: ["post"], [operationsPath]: ["get"],
 };
-const libraryAndAsyncInventory = { ...inventory, ...asyncInventory };
+const accountInventory = {
+  [accountPath]: ["get"], [accountDeletionPath]: ["get", "post"], [deletionRecoveryPath]: ["get"],
+  [cancelDeletionPath]: ["post"], [adminInvitationsPath]: ["get", "post"], [adminInvitationPath]: ["delete"],
+  [adminAccountsPath]: ["get"], [adminAccountPath]: ["get"], [disableAccountPath]: ["post"],
+  [enableAccountPath]: ["post"], [registrationModePath]: ["get", "put"],
+};
+const applicationInventory = { ...inventory, ...asyncInventory, ...accountInventory };
 
 function reference(target, source = rootName) {
   const [file = "", fragment] = target.split("#");
@@ -69,24 +87,24 @@ function declaredParameters(path, method) {
 
 test("the OpenAPI 3.1 documents parse, references resolve, and explicit route inventories match", () => {
   assert.equal(spec.openapi, "3.1.0");
-  assert.equal(spec.info.version, "1.1.0");
+  assert.equal(spec.info.version, "1.2.0");
   for (const [source, document] of Object.entries(documents)) checkReferences(document, source);
   assert.deepEqual(spec.servers, auth.servers);
   assert.deepEqual(spec.servers, [{ url: APPLICATION_ORIGIN }]);
-  assert.deepEqual(new Set(Object.keys(spec.paths)), new Set([healthPath, ...Object.keys(auth.paths), ...Object.keys(libraryAndAsyncInventory)]));
+  assert.deepEqual(new Set(Object.keys(spec.paths)), new Set([healthPath, ...Object.keys(auth.paths), ...Object.keys(applicationInventory)]));
 
   const operationIds = new Set();
   for (const [path, definition] of Object.entries(spec.paths)) {
     const pathItem = definition.$ref ? reference(definition.$ref) : definition;
     const methods = Object.keys(pathItem).filter((key) => key !== "parameters");
-    assert.deepEqual(new Set(methods), new Set(libraryAndAsyncInventory[path] ?? Object.keys(auth.paths[path] ?? { get: {} })));
+    assert.deepEqual(new Set(methods), new Set(applicationInventory[path] ?? Object.keys(auth.paths[path] ?? { get: {} })));
     for (const method of methods) {
       const endpoint = pathItem[method];
       assert.match(endpoint.operationId, /^[a-z][A-Za-z0-9]+$/);
       assert.ok(!operationIds.has(endpoint.operationId), endpoint.operationId);
       operationIds.add(endpoint.operationId);
       assert.ok(Object.keys(endpoint.responses).some((code) => /^2\d\d$|^303$/.test(code)));
-      if (libraryAndAsyncInventory[path]) {
+      if (applicationInventory[path]) {
         const inputs = declaredParameters(path, method);
         assert.equal(new Set(inputs.map(({ in: location, name }) => `${location}:${name}`)).size, inputs.length);
         assert.deepEqual(inputs.filter((input) => input.in === "path").map(({ name, required }) => [name, required]),
@@ -94,7 +112,7 @@ test("the OpenAPI 3.1 documents parse, references resolve, and explicit route in
       }
     }
   }
-  assert.equal(operationIds.size, 25);
+  assert.equal(operationIds.size, 39);
 });
 
 test("the consolidated document preserves the deployed auth operations and public health response", async () => {
@@ -407,5 +425,159 @@ test("async command receipts and operation status distinguish pending, success a
   assert.match(issue.field, new RegExp(schemas.OperationFieldIssue.properties.field.pattern));
   for (const name of ["ExportResult", "ImportResult", "AsyncBookshelfDeletionResult", "OperationFailure"]) {
     assert.equal(schemas[name].additionalProperties, false);
+  }
+});
+
+test("account and administration routes apply current authorization, exact Origin, fresh auth and replay requirements", () => {
+  const origin = reference(parameters.Origin.$ref);
+  for (const [path, methods] of Object.entries(accountInventory)) {
+    for (const method of methods) {
+      const endpoint = operation(path, method);
+      const changesState = method !== "get";
+      const requiresAdmin = path.startsWith("/api/v1/admin/");
+      const startsRecovery = path === deletionRecoveryPath;
+      assert.deepEqual(endpoint.security, startsRecovery ? [] : [changesState
+        ? { applicationSession: [], sessionCsrf: [] } : { applicationSession: [] }]);
+      const inputs = declaredParameters(path, method);
+      assert.equal(inputs.includes(origin), changesState);
+      assert.equal(inputs.includes(parameters.IdempotencyKey), changesState);
+      assert.equal(endpoint["x-requiredRole"], requiresAdmin ? "ADMIN" : undefined);
+      assert.equal(endpoint["x-freshAuthMaxAgeSeconds"], changesState ? FRESH_AUTH_MILLISECONDS / 1000 : undefined);
+      if (startsRecovery) continue;
+      for (const [status, name] of [[400, "BadRequest"], [401, "Unauthorized"], [429, "TooManyRequests"], [503, "Unavailable"]]) {
+        assert.equal(reference(endpoint.responses[status].$ref), responses[name]);
+      }
+      if (changesState || requiresAdmin) {
+        assert.equal(reference(endpoint.responses[403].$ref), changesState ? responses.FreshAccountForbidden : responses.AccountForbidden);
+      }
+      assert.equal(endpoint.responses[415] !== undefined, endpoint.requestBody !== undefined);
+      if (endpoint.requestBody) {
+        assert.equal(endpoint.requestBody.required, true);
+        assert.equal(endpoint.requestBody["x-maxBodyBytes"], 4096);
+        assert.deepEqual(Object.keys(endpoint.requestBody.content), [json]);
+      }
+      for (const [status, entry] of Object.entries(endpoint.responses)) {
+        const reply = entry.$ref ? reference(entry.$ref) : entry;
+        assert.equal(reply.headers["Cache-Control"].$ref, "#/components/headers/NoStore");
+        if (status === "204") assert.equal(reply.content, undefined);
+        else assert.deepEqual(Object.keys(reply.content), [json]);
+      }
+    }
+  }
+});
+
+test("account deletion binds confirmations and recovery to the existing browser callback and current request", () => {
+  const initiate = operation(accountDeletionPath, "post");
+  const request = initiate.requestBody.content[json];
+  const cancel = operation(cancelDeletionPath, "post");
+  const cancellation = cancel.requestBody.content[json];
+  const recovery = operation(deletionRecoveryPath, "get");
+  const pending = operation(accountDeletionPath, "get");
+  assert.equal(reference(request.schema.$ref), schemas.RequestAccountDeletion);
+  assert.equal(reference(cancellation.schema.$ref), schemas.CancelAccountDeletion);
+  for (const [shape, fields, confirm] of [
+    [schemas.RequestAccountDeletion, ["expectedAccountRevision", "confirmDeletion"], "confirmDeletion"],
+    [schemas.CancelAccountDeletion, ["deletionRequestId", "confirmCancellation"], "confirmCancellation"],
+  ]) {
+    assert.equal(shape.additionalProperties, false);
+    assert.deepEqual(shape.required, fields);
+    assert.deepEqual(Object.keys(shape.properties), fields);
+    assert.equal(shape.properties[confirm].const, true);
+  }
+  assert.equal(pending["x-sessionPurpose"], "deletion-recovery");
+  assert.equal(cancel["x-sessionPurpose"], "deletion-recovery");
+  assert.equal(initiate["x-sessionPurpose"], undefined);
+  assert.deepEqual(declaredParameters(deletionRecoveryPath, "get"), []);
+  assert.match(recovery.description, new RegExp(CALLBACK_PATH));
+  const navigation = recovery.responses[303].headers;
+  assert.equal(reference(navigation.Location.$ref), auth.paths[LOGIN_PATH].get.responses[303].headers.Location);
+  assert.equal(reference(navigation["Set-Cookie"].$ref), auth.paths[LOGIN_PATH].get.responses[303].headers["Set-Cookie"]);
+  assert.equal(reference(recovery.responses[400].$ref), auth.paths[LOGIN_PATH].get.responses[400]);
+  const receipt = initiate.responses[202];
+  assert.equal(reference(receipt.content[json].schema.$ref), schemas.PendingAccountDeletion);
+  assert.equal(reference(pending.responses[200].content[json].schema.$ref), schemas.PendingAccountDeletion);
+  const { deletionRequestId, requestedAt, deletionDueAt } = receipt.content[json].example;
+  assert.equal(cancellation.example.deletionRequestId, deletionRequestId);
+  assert.equal(Date.parse(deletionDueAt) - Date.parse(requestedAt), 7 * 24 * 60 * 60 * 1000);
+  for (const reply of [receipt, cancel.responses[204]]) {
+    assert.equal(reference(reply.headers["Set-Cookie"].$ref), auth.paths[LOGOUT_PATH].post.responses[204].headers["Set-Cookie"]);
+  }
+});
+
+test("admin account contracts expose minimal metadata, bounded lists and conditional enable and disable commands", () => {
+  assert.deepEqual(schemas.AccountMetadata.properties.role.enum, ACCOUNT_ROLES);
+  assert.deepEqual(schemas.AccountMetadata.properties.status.enum, ACCOUNT_STATUSES);
+  assert.deepEqual(Object.keys(schemas.AccountMetadata.properties), ["userId", "role", "status", "accountRevision"]);
+  assert.equal(schemas.AccountMetadata.additionalProperties, false);
+  for (const [path, name, item] of [[adminAccountsPath, "AdminAccountPage", "AccountMetadata"],
+    [adminInvitationsPath, "AdminInvitationPage", "InvitationMetadata"]]) {
+    const inputs = declaredParameters(path, "get");
+    assert.ok(inputs.includes(parameters.PageLimit));
+    assert.ok(inputs.includes(parameters.AdminCursor));
+    const { schema } = operation(path, "get").responses[200].content[json];
+    const page = reference(schema.$ref);
+    assert.equal(page, schemas[name]);
+    assert.equal(page.additionalProperties, false);
+    assert.deepEqual(page.required, ["items"]);
+    assert.equal(page.properties.items.maxItems, parameters.PageLimit.schema.maximum);
+    assert.equal(reference(page.properties.items.items.$ref), schemas[item]);
+    assert.equal(reference(page.properties.nextCursor.$ref), schemas.AdminCursor);
+  }
+  for (const [path, output, state] of [[disableAccountPath, "DisabledAccount", "DISABLED"], [enableAccountPath, "CurrentAccount", "ACTIVE"]]) {
+    const endpoint = operation(path, "post");
+    const { schema, example } = endpoint.responses[200].content[json];
+    assert.equal(reference(endpoint.requestBody.content[json].schema.$ref), schemas.AccountTransition);
+    assert.deepEqual(schemas.AccountTransition.required, ["expectedAccountRevision"]);
+    assert.equal(schemas.AccountTransition.additionalProperties, false);
+    assert.equal(reference(schema.$ref), schemas[output]);
+    assert.equal(schemas[output].allOf[1].properties.status.const, state);
+    assert.equal(example.status, state);
+    assert.equal(reference(endpoint.responses[404].$ref), responses.NotFound);
+  }
+  const own = operation(accountPath, "get");
+  assert.ok(declaredParameters(accountPath, "get").every(({ name }) => name !== "userId"));
+  assert.equal(reference(own.responses[200].content[json].schema.$ref), schemas.CurrentAccount);
+});
+
+test("invitations keep an opaque lifecycle and registration supports the two approved modes", () => {
+  const issue = operation(adminInvitationsPath, "post");
+  const { schema, example } = issue.requestBody.content[json];
+  assert.equal(reference(schema.$ref), schemas.CreateInvitation);
+  assert.deepEqual(schemas.CreateInvitation.required, ["email", "expiresInSeconds"]);
+  assert.equal(schemas.CreateInvitation.additionalProperties, false);
+  assert.equal(example.email, normalizeInvitationEmail(example.email));
+  assert.match(example.email, new RegExp(schemas.CreateInvitation.properties.email.pattern));
+  assert.equal(schemas.CreateInvitation.properties.email.maxLength, 254);
+  const receipt = issue.responses[201];
+  assert.equal(reference(receipt.content[json].schema.$ref), schemas.InvitationMetadata);
+  assert.deepEqual(Object.keys(schemas.InvitationMetadata.properties), ["invitationId", "status", "createdAt", "expiresAt"]);
+  assert.deepEqual(schemas.InvitationMetadata.properties.status.enum, ["PENDING", "CONSUMED", "REVOKED", "EXPIRED"]);
+  assert.equal(schemas.InvitationMetadata.additionalProperties, false);
+  const invite = receipt.content[json].example;
+  assert.equal(Date.parse(invite.expiresAt) - Date.parse(invite.createdAt), example.expiresInSeconds * 1000);
+  const location = reference(receipt.headers.Location.$ref);
+  assert.match(adminInvitationPath.replace("{invitationId}", invite.invitationId), new RegExp(location.schema.pattern));
+  assert.equal(operation(adminInvitationPath, "delete").requestBody, undefined);
+  assert.deepEqual(schemas.RegistrationMode.enum, ["INVITE_ONLY", "CLOSED"]);
+  assert.equal(schemas.SetRegistrationMode.additionalProperties, false);
+  assert.deepEqual(schemas.SetRegistrationMode.required, ["mode", "expectedRevision"]);
+  assert.equal(reference(operation(registrationModePath, "put").requestBody.content[json].schema.$ref), schemas.SetRegistrationMode);
+});
+
+test("account and administration errors preserve the shared envelope and declare safe lifecycle conflicts", () => {
+  const freshError = responses.FreshAccountForbidden.content[json];
+  const genericForbidden = responses.AccountForbidden.content[json];
+  assert.equal(reference(genericForbidden.schema.$ref), responses.Forbidden.content[json].schema);
+  assert.equal(reference(freshError.schema.oneOf[0].$ref), reference(genericForbidden.schema.$ref));
+  assert.equal(reference(freshError.schema.oneOf[1].allOf[0].$ref), schemas.Error);
+  assert.equal(freshError.example.code, "FRESH_AUTH_REQUIRED");
+  const [common, lifecycle] = responses.AccountConflict.content[json].schema.oneOf;
+  assert.equal(reference(common.allOf[0].$ref), responses.Conflict.content[json].schema);
+  assert.deepEqual(common.allOf[1].properties.code.enum, ["IDEMPOTENCY_CONFLICT", "CLIENT_UPDATE_REQUIRED"]);
+  assert.equal(reference(lifecycle.allOf[0].$ref), schemas.Error);
+  const codes = lifecycle.allOf[1].oneOf.map(({ properties }) => properties.code.const);
+  for (const value of ["STALE_ACCOUNT_REVISION", "DELETION_REQUEST_CONFLICT", "DELETION_GRACE_EXPIRED",
+    "INVITATION_STATE_CONFLICT", "REGISTRATION_CLOSED", "ACCOUNT_STATE_CONFLICT"]) {
+    assert.ok(codes.includes(value));
   }
 });

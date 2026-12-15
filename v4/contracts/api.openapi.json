@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ShelfState V4 API",
-    "version": "1.1.0",
-    "description": "The v1 contract for ShelfState development. Health and authentication describe the deployed surface. Library operations define the contract for subsequent implementation. All Library operations require an active ShelfState session and an eligible account. The server derives ownership from the session and uses only that owner's active library, including for ADMIN. Direct API requests use the same authentication, CSRF and ownership checks. A new entity mutation checks the active generation, writer fence and any required entity revision atomically with the change. Each successful logical mutation advances the library revision once. Reject undeclared or repeated Library query parameters and undeclared JSON fields. All Library responses use Cache-Control: no-store. Handle infrastructure-generated failures by status and avoid displaying raw provider bodies."
+    "version": "1.2.0",
+    "description": "The v1 contract for ShelfState development. Health and authentication describe the deployed surface. Library operations define the contract for subsequent implementation. All Library operations require an active ShelfState session and an eligible account. The server derives ownership from the session and uses only that owner's active library, including for ADMIN. Direct API requests use the same authentication, CSRF and ownership checks. A new entity mutation checks the active generation, writer fence and any required entity revision atomically with the change. Each successful logical mutation advances the library revision once. Reject undeclared or repeated query parameters and undeclared JSON fields in Library, account and administrative operations. For account and administrative mutations, validate the current session and its purpose, exact Origin, session-bound CSRF, required current role and freshness before evaluating idempotency, including replays. All Library, account and administrative responses use Cache-Control: no-store. Handle infrastructure-generated failures by status and avoid displaying raw provider bodies."
   },
   "servers": [{"url": "https://dev.shelfstate.codecorax.com"}],
   "paths": {
@@ -947,6 +947,595 @@
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
+    },
+    "/api/v1/account": {
+      "get": {
+        "operationId": "getCurrentAccount",
+        "summary": "Read metadata for the active account",
+        "description": "Resolve the account from the active application session. The response gives the server-derived principal and an optimistic account revision. Recover a pending deletion through the dedicated recovery flow. Use the existing session and export routes for session self-service and Library portability.",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "Current active account metadata",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/CurrentAccount"},
+                "example": {
+                  "userId": "00000000-0000-4000-8000-000000000061",
+                  "role": "USER",
+                  "status": "ACTIVE",
+                  "accountRevision": 5
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/account/deletion": {
+      "get": {
+        "operationId": "getPendingAccountDeletion",
+        "summary": "Read the pending request authorized for deletion recovery",
+        "description": "Use only the short-lived recovery session obtained for the existing account and current deletion request. The recovery session binds fresh Cognito proof to the browser, authenticated account, and deletion request. The server enforces the request and grace deadline on read. An ordinary application session does not grant access to this route.",
+        "x-sessionPurpose": "deletion-recovery",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "The current pending request and its authoritative cancellation deadline",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/PendingAccountDeletion"},
+                "example": {
+                  "deletionRequestId": "00000000-0000-4000-8000-000000000062",
+                  "status": "PENDING_DELETION",
+                  "requestedAt": "2026-12-14T16:00:00.000Z",
+                  "deletionDueAt": "2026-12-21T16:00:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      },
+      "post": {
+        "operationId": "requestAccountDeletion",
+        "summary": "Request deletion of the signed-in account after the grace period",
+        "description": "Require an active owner session and verified Cognito authentication less than five minutes old. The user must explicitly confirm deletion and supply the current account revision. Atomically enter PENDING_DELETION once and invalidate all existing application sessions. End ordinary access immediately and preserve Cognito proof of the existing identity for cancellation during grace. Record the server's grace deadline about seven days later and arrange delayed deletion for this request. Scheduling retries keep the same request and deadline. The worker rechecks account state, request version and deadline. Clear the initiating session and CSRF cookies on the committed transition. A matching replay cannot schedule a second request or clear cookies for a newer session. A lost response does not reauthorize the revoked session. Use deletion recovery to check whether the request was accepted.",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/RequestAccountDeletion"},
+              "example": {"expectedAccountRevision": 5, "confirmDeletion": true}
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Deletion is pending until deletionDueAt",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"},
+              "Set-Cookie": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1logout/post/responses/204/headers/Set-Cookie"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/PendingAccountDeletion"},
+                "example": {
+                  "deletionRequestId": "00000000-0000-4000-8000-000000000062",
+                  "status": "PENDING_DELETION",
+                  "requestedAt": "2026-12-14T16:00:00.000Z",
+                  "deletionDueAt": "2026-12-21T16:00:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/account/deletion/recovery": {
+      "get": {
+        "operationId": "beginAccountDeletionRecovery",
+        "summary": "Start browser-bound fresh authentication for deletion recovery",
+        "description": "Start a short-lived, single-use recovery OAuth transaction with prompt=login and no target account parameter. This navigation changes no account state. Use the existing /api/v1/auth/callback, allowlisted return path and browser-bound PKCE, state and nonce checks. Require a verified integer auth_time strictly after the recovery transaction's creation second and no later than token issuance or current server time. Resolve only an existing issuer and subject mapping for the authenticated Cognito identity. The ordinary login and reauthentication branches retain their existing contract. In the recovery branch, verify that the account is pending within its grace period. Issue a recovery-only session using the existing secure session and CSRF cookies, bound to this browser, deletion request and account version. It expires at the earlier of five minutes after auth_time or the grace deadline and authorizes only the pending-request read and cancel routes. Standard login, refresh and invalidated sessions confer no recovery authority. Ineligible identity or request outcomes use the generic callback failure. Recovery never provisions an identity.",
+        "security": [],
+        "responses": {
+          "303": {
+            "description": "Browser-bound deletion recovery started",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"},
+              "Location": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1login/get/responses/303/headers/Location"},
+              "Set-Cookie": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1login/get/responses/303/headers/Set-Cookie"}
+            }
+          },
+          "400": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1login/get/responses/400"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1login/get/responses/503"}
+        }
+      }
+    },
+    "/api/v1/account/deletion/cancel": {
+      "post": {
+        "operationId": "cancelAccountDeletion",
+        "summary": "Cancel the owner’s pending deletion within the grace period",
+        "description": "Require a recovery-only session, its CSRF value, exact Origin, fresh Cognito proof and explicit confirmation. Derive the owner from recovery and check the caller's deletion request ID against the bound request. At commit, verify the recovery authority and freshness are still valid and atomically recheck the request, account version, state and deadline. Cancel only that request strictly before deletionDueAt and before deletion execution starts. Restore the same account to ACTIVE, neutralize the scheduled deletion and invalidate recovery and prior sessions. Clear the initiating cookies and sign in normally afterward. An idempotency key cannot authorize a replay after recovery authority is consumed or clear cookies for a newer session.",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "x-sessionPurpose": "deletion-recovery",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/CancelAccountDeletion"},
+              "example": {"deletionRequestId": "00000000-0000-4000-8000-000000000062", "confirmCancellation": true}
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The account is active. Sign in again.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"},
+              "Set-Cookie": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1logout/post/responses/204/headers/Set-Cookie"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/invitations": {
+      "get": {
+        "operationId": "listInvitations",
+        "summary": "List minimal invitation state for administration",
+        "description": "Check current ADMIN authorization before processing the cursor or querying invitation records. Return the opaque invitation ID, effective status and timestamps. Evaluate expiry from server time. The listing excludes email addresses, recipient account identifiers, and invitation secrets.",
+        "x-requiredRole": "ADMIN",
+        "security": [{"applicationSession": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/PageLimit"},
+          {"$ref": "#/components/parameters/AdminCursor"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded invitation metadata page",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/AdminInvitationPage"},
+                "example": {
+                  "items": [
+                    {
+                      "invitationId": "00000000-0000-4000-8000-000000000063",
+                      "status": "PENDING",
+                      "createdAt": "2026-12-14T16:00:00.000Z",
+                      "expiresAt": "2026-12-15T16:00:00.000Z"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/AccountForbidden"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      },
+      "post": {
+        "operationId": "createInvitation",
+        "summary": "Create a single-use invitation for a verified email",
+        "description": "Require a current ADMIN with recent Cognito authentication. Normalize the destination through the verified-email invitation rules and require INVITE_ONLY at commit. A different key cannot overwrite an unexpired pending invitation for the normalized email. The invitation authorizes account creation only after verified Cognito login and conditional single-use consumption. It conveys no role. An authorized replay returns the original ID without duplicating onboarding effects. Audit the action without logging the submitted address or other sensitive material.",
+        "x-requiredRole": "ADMIN",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/CreateInvitation"},
+              "example": {"email": "invitee@example.invalid", "expiresInSeconds": 86400}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The issued invitation and its effective state",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"},
+              "Location": {"$ref": "#/components/headers/InvitationLocation"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/InvitationMetadata"},
+                "example": {
+                  "invitationId": "00000000-0000-4000-8000-000000000063",
+                  "status": "PENDING",
+                  "createdAt": "2026-12-14T16:00:00.000Z",
+                  "expiresAt": "2026-12-15T16:00:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/invitations/{invitationId}": {
+      "delete": {
+        "operationId": "revokeInvitation",
+        "summary": "Revoke an unused invitation",
+        "description": "Send no request body. Require current ADMIN and fresh Cognito authentication. Conditionally revoke the exact, still-usable invitation by its immutable ID before it can be consumed. Revocation and concurrent consumption cannot both succeed. Keep bounded audit metadata. A matching replay returns the original result when the caller is still authorized. Revocation is permitted while registration is CLOSED.",
+        "x-requiredRole": "ADMIN",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/InvitationId"},
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "responses": {
+          "204": {
+            "description": "The invitation is revoked",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/accounts": {
+      "get": {
+        "operationId": "listAdminAccounts",
+        "summary": "List minimal account status and role metadata",
+        "description": "Check current ADMIN before processing the cursor or querying account metadata. Return only ShelfState account IDs, roles, statuses and optimistic revisions. Use the same query and current administrative authority for each page. Library content remains owner-scoped.",
+        "x-requiredRole": "ADMIN",
+        "security": [{"applicationSession": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/PageLimit"},
+          {"$ref": "#/components/parameters/AdminCursor"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded account metadata page",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/AdminAccountPage"},
+                "example": {
+                  "items": [
+                    {
+                      "userId": "00000000-0000-4000-8000-000000000061",
+                      "role": "USER",
+                      "status": "ACTIVE",
+                      "accountRevision": 5
+                    },
+                    {
+                      "userId": "00000000-0000-4000-8000-000000000064",
+                      "role": "USER",
+                      "status": "DISABLED",
+                      "accountRevision": 6
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/AccountForbidden"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/accounts/{userId}": {
+      "get": {
+        "operationId": "getAdminAccount",
+        "summary": "Read administrative metadata for one account",
+        "description": "Check current ADMIN before resolving the target. The target ID selects only account metadata and gives no authority over the target's Library. An absent or retired account has the same 404.",
+        "x-requiredRole": "ADMIN",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/AdminUserId"}, {"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "Minimal administrative account metadata",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/AccountMetadata"},
+                "example": {
+                  "userId": "00000000-0000-4000-8000-000000000061",
+                  "role": "USER",
+                  "status": "ACTIVE",
+                  "accountRevision": 5
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/AccountForbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/accounts/{userId}/disable": {
+      "post": {
+        "operationId": "disableAccount",
+        "summary": "Disable an active account and invalidate its sessions",
+        "description": "Recheck current ADMIN and fresh authentication at the transition. Conditionally disable the exact ACTIVE account at the expected revision. Application access stops immediately and every prior session is invalidated even if the identity-provider update must be reconciled. Preserve the account, identity mapping and Library. A PENDING_DELETION account cannot be changed through this command. Audit the transition.",
+        "x-requiredRole": "ADMIN",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/AdminUserId"},
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/AccountTransition"}, "example": {"expectedAccountRevision": 5}}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The account is disabled and prior sessions are invalid",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/DisabledAccount"},
+                "example": {
+                  "userId": "00000000-0000-4000-8000-000000000061",
+                  "role": "USER",
+                  "status": "DISABLED",
+                  "accountRevision": 6
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/accounts/{userId}/enable": {
+      "post": {
+        "operationId": "enableAccount",
+        "summary": "Restore sign-in eligibility for a disabled account",
+        "description": "Recheck current ADMIN and fresh authentication at the transition. Conditionally enable only a DISABLED account at the expected revision. Keep application access disabled if the identity-provider change required for enablement fails. Restore eligibility to sign in with the same identity and account. Sessions issued before disablement stay invalid. A PENDING_DELETION account cannot be enabled here. Audit the transition.",
+        "x-requiredRole": "ADMIN",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/AdminUserId"},
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/AccountTransition"}, "example": {"expectedAccountRevision": 6}}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The account is active and may sign in",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/CurrentAccount"},
+                "example": {
+                  "userId": "00000000-0000-4000-8000-000000000061",
+                  "role": "USER",
+                  "status": "ACTIVE",
+                  "accountRevision": 7
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/admin/registration-mode": {
+      "get": {
+        "operationId": "getRegistrationMode",
+        "summary": "Read the current server-enforced registration mode",
+        "x-requiredRole": "ADMIN",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "Current registration mode and revision",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RegistrationSettings"},
+                "example": {"mode": "INVITE_ONLY", "revision": 2}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/AccountForbidden"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      },
+      "put": {
+        "operationId": "setRegistrationMode",
+        "summary": "Set registration to invite-only or closed",
+        "description": "Require current ADMIN and fresh authentication. Apply the selected mode only if the registration revision matches, and audit the change. V4 launches in INVITE_ONLY. Require that mode at invitation issuance and as part of the atomic first-account provisioning and invitation-consumption decision, including for outstanding invitations. CLOSED prevents those commits. Existing eligible accounts can still sign in, and administrators can still list and revoke invitations. Returning to INVITE_ONLY preserves the existing invitation state and deadlines.",
+        "x-requiredRole": "ADMIN",
+        "x-freshAuthMaxAgeSeconds": 300,
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/SetRegistrationMode"},
+              "example": {"mode": "CLOSED", "expectedRevision": 2}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The effective registration mode",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RegistrationSettings"},
+                "example": {"mode": "CLOSED", "revision": 3}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/FreshAccountForbidden"},
+          "409": {"$ref": "#/components/responses/AccountConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
     }
   },
   "components": {
@@ -955,6 +1544,15 @@
       "sessionCsrf": {"$ref": "./oauth.openapi.json#/components/securitySchemes/sessionCsrf"}
     },
     "headers": {
+      "InvitationLocation": {
+        "description": "Relative URI of the newly created invitation.",
+        "schema": {
+          "type": "string",
+          "format": "uri-reference",
+          "maxLength": 80,
+          "pattern": "^/api/v1/admin/invitations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        }
+      },
       "NoReferrer": {
         "description": "Transfer grant responses must not be used as a referrer.",
         "schema": {"type": "string", "const": "no-referrer"}
@@ -983,6 +1581,15 @@
       }
     },
     "parameters": {
+      "AdminUserId": {
+        "name": "userId",
+        "in": "path",
+        "required": true,
+        "schema": {"$ref": "#/components/schemas/UuidV4"},
+        "description": "Target account reference for this administrative function. It does not specify the caller or grant authority."
+      },
+      "InvitationId": {"name": "invitationId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/UuidV4"}},
+      "AdminCursor": {"name": "cursor", "in": "query", "required": false, "schema": {"$ref": "#/components/schemas/AdminCursor"}},
       "OperationId": {"name": "operationId", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/UuidV4"}},
       "Origin": {"$ref": "./oauth.openapi.json#/paths/~1api~1v1~1auth~1logout/post/parameters/0"},
       "IdempotencyKey": {
@@ -1649,6 +2256,172 @@
           }
         ]
       },
+      "AccountMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["userId", "role", "status", "accountRevision"],
+        "properties": {
+          "userId": {"$ref": "#/components/schemas/UuidV4", "description": "Immutable ShelfState account ID."},
+          "role": {"type": "string", "enum": ["USER", "ADMIN"]},
+          "status": {"type": "string", "enum": ["ACTIVE", "DISABLED", "PENDING_DELETION"]},
+          "accountRevision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Server-managed optimistic account revision. It advances on state or role changes. Compare it to prevent stale commands."
+          }
+        },
+        "description": "The minimum application account metadata. Excludes login attributes, internal session state and all Library data."
+      },
+      "CurrentAccount": {
+        "allOf": [
+          {"$ref": "#/components/schemas/AccountMetadata"},
+          {"properties": {"status": {"type": "string", "const": "ACTIVE"}}}
+        ]
+      },
+      "DisabledAccount": {
+        "allOf": [
+          {"$ref": "#/components/schemas/AccountMetadata"},
+          {"properties": {"status": {"type": "string", "const": "DISABLED"}}}
+        ]
+      },
+      "AccountTransition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedAccountRevision"],
+        "properties": {
+          "expectedAccountRevision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Must match the target's current account revision. This comparison token conveys no authority."
+          }
+        }
+      },
+      "RequestAccountDeletion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedAccountRevision", "confirmDeletion"],
+        "properties": {
+          "expectedAccountRevision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Must match the target's current account revision. This comparison token conveys no authority."
+          },
+          "confirmDeletion": {
+            "type": "boolean",
+            "const": true,
+            "description": "Affirm only after the owner deliberately confirms the deletion request."
+          }
+        }
+      },
+      "PendingAccountDeletion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["deletionRequestId", "status", "requestedAt", "deletionDueAt"],
+        "properties": {
+          "deletionRequestId": {
+            "$ref": "#/components/schemas/UuidV4",
+            "description": "Opaque identifier bound to this version of the pending deletion. Does not authorize cancellation."
+          },
+          "status": {"type": "string", "const": "PENDING_DELETION"},
+          "requestedAt": {"$ref": "#/components/schemas/Timestamp"},
+          "deletionDueAt": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Server-authoritative end of the approximately seven-day grace period. Cancellation must commit strictly before this instant."
+          }
+        }
+      },
+      "CancelAccountDeletion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["deletionRequestId", "confirmCancellation"],
+        "properties": {
+          "deletionRequestId": {
+            "$ref": "#/components/schemas/UuidV4",
+            "description": "Must match the exact current request bound by the recovery session."
+          },
+          "confirmCancellation": {"type": "boolean", "const": true, "description": "Affirm the owner's explicit cancellation decision."}
+        }
+      },
+      "CreateInvitation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "expiresInSeconds"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "minLength": 3,
+            "maxLength": 254,
+            "pattern": "^[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+$",
+            "description": "One ASCII email address. Submit without surrounding whitespace. The server normalizes case according to the verified-email invitation rules."
+          },
+          "expiresInSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 604800,
+            "description": "Working bound of one minute to seven days. The server sets the authoritative expiresAt."
+          }
+        }
+      },
+      "InvitationMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["invitationId", "status", "createdAt", "expiresAt"],
+        "properties": {
+          "invitationId": {"$ref": "#/components/schemas/UuidV4", "description": "Opaque server-generated ID of this invitation."},
+          "status": {
+            "type": "string",
+            "enum": ["PENDING", "CONSUMED", "REVOKED", "EXPIRED"],
+            "description": "Server-derived effective state. A pending record past expiresAt is reported as EXPIRED."
+          },
+          "createdAt": {"$ref": "#/components/schemas/Timestamp"},
+          "expiresAt": {"$ref": "#/components/schemas/Timestamp"}
+        }
+      },
+      "AdminCursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048,
+        "pattern": "^[A-Za-z0-9._~-]+$",
+        "description": "Opaque integrity-protected continuation, bound to the current administrator, collection, query and page size. Only a currently authorized ADMIN can continue. Expired, malformed, and out-of-scope cursors share INVALID_CURSOR. Start from the first page without this cursor."
+      },
+      "AdminAccountPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 50, "items": {"$ref": "#/components/schemas/AccountMetadata"}},
+          "nextCursor": {"$ref": "#/components/schemas/AdminCursor", "description": "Omitted on the terminal page."}
+        }
+      },
+      "AdminInvitationPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 50, "items": {"$ref": "#/components/schemas/InvitationMetadata"}},
+          "nextCursor": {"$ref": "#/components/schemas/AdminCursor", "description": "Omitted on the terminal page."}
+        }
+      },
+      "RegistrationMode": {"type": "string", "enum": ["INVITE_ONLY", "CLOSED"]},
+      "RegistrationSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "revision"],
+        "properties": {
+          "mode": {"$ref": "#/components/schemas/RegistrationMode"},
+          "revision": {"$ref": "#/components/schemas/Revision"}
+        }
+      },
+      "SetRegistrationMode": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "expectedRevision"],
+        "properties": {
+          "mode": {"$ref": "#/components/schemas/RegistrationMode"},
+          "expectedRevision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Expected revision of the current registration setting."
+          }
+        }
+      },
       "FieldIssue": {
         "type": "object",
         "additionalProperties": false,
@@ -1685,6 +2458,138 @@
       }
     },
     "responses": {
+      "AccountForbidden": {
+        "description": "Current role or request security checks did not authorize this function.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/responses/Forbidden/content/application~1json/schema"},
+            "example": {"code": "REQUEST_FORBIDDEN", "message": "Request forbidden."}
+          }
+        }
+      },
+      "FreshAccountForbidden": {
+        "description": "The security checks forbid this operation or a currently authorized caller needs fresh authentication. Use the normal reauthentication flow for an active session or start deletion recovery again for a pending account.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {"$ref": "#/components/responses/Forbidden/content/application~1json/schema"},
+                {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Error"},
+                    {
+                      "properties": {
+                        "code": {"const": "FRESH_AUTH_REQUIRED"},
+                        "message": {"const": "Reauthenticate to continue."},
+                        "fieldIssues": false
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "example": {"code": "FRESH_AUTH_REQUIRED", "message": "Reauthenticate to continue."}
+          }
+        }
+      },
+      "AccountConflict": {
+        "description": "An optimistic token, idempotency request, administrative state or deletion deadline does not allow this change. Refresh authorized state and follow the response code. Deletion recovery cannot override an expired grace period. An invalid or expired recovery session receives the normal 401.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Referrer-Policy": {"$ref": "#/components/headers/NoReferrer"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                  {
+                    "allOf": [
+                      {"$ref": "#/components/responses/Conflict/content/application~1json/schema"},
+                      {"properties": {"code": {"enum": ["IDEMPOTENCY_CONFLICT", "CLIENT_UPDATE_REQUIRED"]}}}
+                    ]
+                  },
+                {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Error"},
+                    {
+                      "oneOf": [
+                        {
+                          "properties": {
+                            "code": {"const": "STALE_ACCOUNT_REVISION"},
+                            "message": {"const": "The account state has changed."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "STALE_REGISTRATION_REVISION"},
+                            "message": {"const": "The registration mode has changed."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "ACCOUNT_STATE_CONFLICT"},
+                            "message": {"const": "The account cannot make that transition."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "DELETION_REQUEST_CONFLICT"},
+                            "message": {"const": "The pending deletion request has changed."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "DELETION_GRACE_EXPIRED"},
+                            "message": {"const": "The deletion grace period has ended."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "INVITATION_STATE_CONFLICT"},
+                            "message": {"const": "The invitation is not available for this action."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "INVITATION_CONFLICT"},
+                            "message": {"const": "An invitation already exists for this request."},
+                            "fieldIssues": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "code": {"const": "REGISTRATION_CLOSED"},
+                            "message": {"const": "Registration is closed."},
+                            "fieldIssues": false
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "example": {"code": "STALE_ACCOUNT_REVISION", "message": "The account state has changed."}
+          }
+        }
+      },
       "TransferConflict": {
         "description": "A standard Library conflict or a transfer state conflict. For an owned upload, UPLOAD_NOT_READY allows completing the reserved PUT and retrying the same import before acceptance. UPLOAD_ALREADY_USED means a different operation claimed it. UPLOAD_GRANT_CLOSED means replay cannot extend or reopen an upload grant. For an owned export, EXPORT_NOT_READY means consult operation status before requesting a download.",
         "headers": {

@@ -22,13 +22,14 @@ Detailed package rules remain in
 | WP-013 and Milestone 2 | **WP-013 accepted with exceptions. Milestone 2 complete with the recorded exceptions.** See the [final human acceptance](#wp-013-final-human-acceptance). |
 | WP-014 | **Complete and accepted by the owner.** See the [Library persistence acceptance record](#wp-014-final-human-acceptance). |
 | WP-015 | **Complete and accepted by the owner.** See the [Library domain checkpoint](#wp-015-library-domain-checkpoint). |
+| WP-016 | **Complete and accepted by the owner.** See the [consolidated OpenAPI checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). All contract slices are locally verified. Final human acceptance is pending. See the [consolidated checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
+| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). The first slice establishes the local protocol foundation. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -101,6 +102,10 @@ cookie preservation on replay, and registration enforcement at the provisioning 
 
 ## WP-016 migration and consolidated contract checkpoint
 
+The owner gave final human acceptance to `001190c` on 2026-12-15, including the
+[authoritative OpenAPI contract](../v4/contracts/api.openapi.json), the 21 consolidated checks, the
+deployed-authentication regression, and the completed independent review corrections recorded below.
+
 `GET /api/v1/library/compatibility` reports the active owner's generation, revision and schema version. The
 compatibility decision distinguishes a usable Library, an approved transition that is required, and update-required
 conflicts for unsupported clients or schemas. `POST /api/v1/migrations` requires the active owner session, exact
@@ -125,7 +130,7 @@ All 30 accepted path items and 98 components match `70e6073`. The shared operati
 corrected an older assertion that applied the base Library error shape to composed response schemas.
 
 Independent review clarified migration readiness, pre-acceptance conflicts versus terminal failures, and atomic
-fence release. The contract is ready for final human acceptance.
+fence release.
 
 ## WP-015 Library domain checkpoint
 

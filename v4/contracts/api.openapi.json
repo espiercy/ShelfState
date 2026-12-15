@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ShelfState V4 API",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "The v1 contract for ShelfState development. Health and authentication describe the deployed surface. Library operations define the contract for subsequent implementation. All Library operations require an active ShelfState session and an eligible account. The server derives ownership from the session and uses only that owner's active library, including for ADMIN. Direct API requests use the same authentication, CSRF and ownership checks. A new entity mutation checks the active generation, writer fence and any required entity revision atomically with the change. Each successful logical mutation advances the library revision once. Reject undeclared or repeated query parameters and undeclared JSON fields in Library, account and administrative operations. For account and administrative mutations, validate the current session and its purpose, exact Origin, session-bound CSRF, required current role and freshness before evaluating idempotency, including replays. All Library, account and administrative responses use Cache-Control: no-store. Handle infrastructure-generated failures by status and avoid displaying raw provider bodies."
   },
   "servers": [{"url": "https://dev.shelfstate.codecorax.com"}],
@@ -1536,6 +1536,99 @@
           "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
+    },
+    "/api/v1/library/compatibility": {
+      "get": {
+        "operationId": "getLibraryCompatibility",
+        "summary": "Check the current owner's persisted Library compatibility",
+        "description": "Resolve the owner from the active application session, including for ADMIN. Read the authoritative active generation, logical schema version and library revision as one snapshot. Evaluate the current server compatibility policy, using the client build identifier only as a compatibility signal. Report COMPATIBLE when ordinary Library access is supported without a required migration. Report MIGRATION_REQUIRED only when policy requires migration before ordinary access and an approved transition is available to this client. An unsupported client or source receives the corresponding update-required conflict. The read does not initialize or change the Library. A readiness result describes the captured state and reserves no write authority.",
+        "security": [{"applicationSession": []}],
+        "parameters": [{"$ref": "#/components/parameters/ClientBuild"}],
+        "responses": {
+          "200": {
+            "description": "Compatibility and source preconditions for the owner's active Library",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/LibraryCompatibility"},
+                "example": {
+                  "status": "COMPATIBLE",
+                  "schemaVersion": 1,
+                  "library": {"generationId": "00000000-0000-4000-8000-000000000070", "libraryRevision": 6}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "409": {"$ref": "#/components/responses/LibraryCompatibilityConflict"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/migrations": {
+      "post": {
+        "operationId": "startLibraryMigration",
+        "summary": "Start an approved migration of the current owner's persisted Library",
+        "description": "Resolve the owner from the active application session, including for ADMIN. Validate session-bound CSRF, exact Origin and the request before evaluating idempotency. A matching authorized replay within the retry window returns the original operation, including after activation. For a new command, compare all three expectations with current server state and select the approved migration and target from the server registry. An unsupported client or source, stale expectations, incompatible writer fence, or unnecessary migration at acceptance returns 409 with no operation or Library changes.\n\nThe accepted operation binds the source version, generation and revision to the server-selected transition. It rechecks the source when acquiring the exclusive write fence, then builds and fully validates a complete new generation. Preserve resource IDs and canonical relationships under the approved rules. Until successful activation, reads use only the currently active generation. At activation, check the source, supported transition and valid fence ownership. Switch the generation and schema version, advance the library revision, and release the fence atomically. Retain the previous generation for the bounded recovery window. If work accepted with 202 later encounters a stale source, loses the fence, or cannot complete safely, report a sanitized terminal failure through the owned status URL. A failed operation publishes no staged data.",
+        "security": [{"applicationSession": [], "sessionCsrf": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/Origin"},
+          {"$ref": "#/components/parameters/IdempotencyKey"},
+          {"$ref": "#/components/parameters/ClientBuild"}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "UTF-8 application/json only, with at most 4,096 decoded UTF-8 bytes before parsing.",
+          "x-maxBodyBytes": 4096,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/StartLibraryMigration"},
+              "examples": {
+                "sourcePreconditions": {
+                  "summary": "Synthetic source expectations for the request shape",
+                  "value": {
+                    "expectedGeneration": "00000000-0000-4000-8000-000000000070",
+                    "expectedLibraryRevision": 6,
+                    "expectedSchemaVersion": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Owned migration operation accepted. Poll statusUrl using Retry-After when provided.",
+            "headers": {
+              "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Location": {"$ref": "#/components/headers/OperationLocation"},
+              "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OperationAccepted"},
+                "example": {
+                  "operationId": "00000000-0000-4000-8000-000000000071",
+                  "statusUrl": "/api/v1/operations/00000000-0000-4000-8000-000000000071"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/LibraryMigrationConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
     }
   },
   "components": {
@@ -2208,13 +2301,51 @@
           }
         ]
       },
+      "PersistedLibrarySchemaVersion": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991,
+        "description": "Logical persisted Library schema version. This is a representation bound. The server registry defines approved versions and transitions."
+      },
+      "LibraryCompatibility": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "schemaVersion", "library"],
+        "properties": {
+          "status": {"type": "string", "enum": ["COMPATIBLE", "MIGRATION_REQUIRED"]},
+          "schemaVersion": {"$ref": "#/components/schemas/PersistedLibrarySchemaVersion"},
+          "library": {"$ref": "#/components/schemas/LibraryMetadata"}
+        }
+      },
+      "StartLibraryMigration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedGeneration", "expectedLibraryRevision", "expectedSchemaVersion"],
+        "properties": {
+          "expectedGeneration": {"$ref": "#/components/schemas/GenerationId"},
+          "expectedLibraryRevision": {"$ref": "#/components/schemas/Revision"},
+          "expectedSchemaVersion": {"$ref": "#/components/schemas/PersistedLibrarySchemaVersion"}
+        },
+        "description": "Compare these expectations with the server's active source before accepting a new operation. A generation mismatch returns STALE_GENERATION. A revision or schema-version mismatch returns STALE_LIBRARY_REVISION. The server selects the owner, source and target from authoritative state and the approved registry."
+      },
+      "LibraryMigrationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceSchemaVersion", "targetSchemaVersion", "library"],
+        "properties": {
+          "sourceSchemaVersion": {"$ref": "#/components/schemas/PersistedLibrarySchemaVersion"},
+          "targetSchemaVersion": {"$ref": "#/components/schemas/PersistedLibrarySchemaVersion"},
+          "library": {"$ref": "#/components/schemas/LibraryMetadata"}
+        },
+        "description": "The schema transition selected by the server and the Library generation and revision at successful activation."
+      },
       "LibraryOperation": {
         "type": "object",
         "additionalProperties": false,
         "required": ["operationId", "kind", "state", "createdAt", "updatedAt", "expiresAt"],
         "properties": {
           "operationId": {"$ref": "#/components/schemas/UuidV4"},
-          "kind": {"type": "string", "enum": ["IMPORT", "EXPORT", "BOOKSHELF_DELETE"]},
+          "kind": {"type": "string", "enum": ["IMPORT", "EXPORT", "BOOKSHELF_DELETE", "MIGRATION"]},
           "state": {"type": "string", "enum": ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED"]},
           "createdAt": {"$ref": "#/components/schemas/Timestamp"},
           "updatedAt": {"$ref": "#/components/schemas/Timestamp"},
@@ -2239,13 +2370,19 @@
                   "kind": {"const": "BOOKSHELF_DELETE"},
                   "result": {"$ref": "#/components/schemas/AsyncBookshelfDeletionResult"}
                 }
+              },
+              {
+                "properties": {
+                  "kind": {"const": "MIGRATION"},
+                  "result": {"$ref": "#/components/schemas/LibraryMigrationResult"}
+                }
               }
             ]
           },
           {
             "required": ["failure"],
             "properties": {"state": {"const": "FAILED"}, "result": false},
-            "if": {"properties": {"kind": {"enum": ["EXPORT", "BOOKSHELF_DELETE"]}}},
+            "if": {"properties": {"kind": {"enum": ["EXPORT", "BOOKSHELF_DELETE", "MIGRATION"]}}},
             "then": {
               "properties": {
                 "failure": {
@@ -2458,6 +2595,66 @@
       }
     },
     "responses": {
+      "LibraryCompatibilityConflict": {
+        "description": "CLIENT_UPDATE_REQUIRED means the caller needs a supported ShelfState client. LIBRARY_UPDATE_REQUIRED means the server lacks approved handling for this persisted schema and the caller must stop incompatible Library requests until support is available. LIBRARY_NOT_INITIALIZED means the owner has no active Library and may initialize it explicitly. These outcomes make no changes.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref": "#/components/responses/Conflict/content/application~1json/schema"},
+                {"properties": {"code": {"enum": ["CLIENT_UPDATE_REQUIRED", "LIBRARY_UPDATE_REQUIRED", "LIBRARY_NOT_INITIALIZED"]}}}
+              ]
+            },
+            "examples": {
+              "unsupportedSchema": {
+                "value": {"code": "LIBRARY_UPDATE_REQUIRED", "message": "The library must be updated before continuing."}
+              },
+              "clientUpdateRequired": {
+                "value": {"code": "CLIENT_UPDATE_REQUIRED", "message": "Update ShelfState before continuing."}
+              }
+            }
+          }
+        }
+      },
+      "LibraryMigrationConflict": {
+        "description": "Compatibility, source expectations, a live writer fence or idempotency prevents a new operation. Recheck compatibility and source preconditions after stale-state or writer-fence conflicts. MIGRATION_NOT_REQUIRED means the current source is already compatible and no migration is needed. An unsupported schema or client receives the corresponding update-required code. These outcomes do not stage or activate a generation.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/NoStore"},
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "allOf": [
+                    {"$ref": "#/components/responses/Conflict/content/application~1json/schema"},
+                    {"properties": {"code": {"enum": [
+                      "CLIENT_UPDATE_REQUIRED", "LIBRARY_UPDATE_REQUIRED", "LIBRARY_NOT_INITIALIZED", "STALE_GENERATION",
+                      "STALE_LIBRARY_REVISION", "LIBRARY_BUSY", "IDEMPOTENCY_CONFLICT"
+                    ]}}}
+                  ]
+                },
+                {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Error"},
+                    {"properties": {
+                      "code": {"const": "MIGRATION_NOT_REQUIRED"},
+                      "message": {"const": "The library does not require migration."},
+                      "fieldIssues": false
+                    }}
+                  ]
+                }
+              ]
+            },
+            "example": {"code": "MIGRATION_NOT_REQUIRED", "message": "The library does not require migration."}
+          }
+        }
+      },
       "AccountForbidden": {
         "description": "Current role or request security checks did not authorize this function.",
         "headers": {

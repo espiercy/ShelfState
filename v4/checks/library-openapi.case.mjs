@@ -30,6 +30,8 @@ const importsPath = "/api/v1/imports";
 const exportsPath = "/api/v1/exports";
 const downloadPath = "/api/v1/exports/{operationId}/download";
 const operationsPath = "/api/v1/operations/{operationId}";
+const libraryCompatibilityPath = `${libraryPath}/compatibility`;
+const migrationsPath = "/api/v1/migrations";
 const accountPath = "/api/v1/account";
 const accountDeletionPath = `${accountPath}/deletion`;
 const deletionRecoveryPath = `${accountDeletionPath}/recovery`;
@@ -54,7 +56,8 @@ const accountInventory = {
   [adminAccountsPath]: ["get"], [adminAccountPath]: ["get"], [disableAccountPath]: ["post"],
   [enableAccountPath]: ["post"], [registrationModePath]: ["get", "put"],
 };
-const applicationInventory = { ...inventory, ...asyncInventory, ...accountInventory };
+const migrationInventory = { [libraryCompatibilityPath]: ["get"], [migrationsPath]: ["post"] };
+const applicationInventory = { ...inventory, ...asyncInventory, ...accountInventory, ...migrationInventory };
 
 function reference(target, source = rootName) {
   const [file = "", fragment] = target.split("#");
@@ -87,7 +90,7 @@ function declaredParameters(path, method) {
 
 test("the OpenAPI 3.1 documents parse, references resolve, and explicit route inventories match", () => {
   assert.equal(spec.openapi, "3.1.0");
-  assert.equal(spec.info.version, "1.2.0");
+  assert.equal(spec.info.version, "1.3.0");
   for (const [source, document] of Object.entries(documents)) checkReferences(document, source);
   assert.deepEqual(spec.servers, auth.servers);
   assert.deepEqual(spec.servers, [{ url: APPLICATION_ORIGIN }]);
@@ -112,7 +115,7 @@ test("the OpenAPI 3.1 documents parse, references resolve, and explicit route in
       }
     }
   }
-  assert.equal(operationIds.size, 39);
+  assert.equal(operationIds.size, 41);
 });
 
 test("the consolidated document preserves the deployed auth operations and public health response", async () => {
@@ -229,6 +232,7 @@ test("the documented JSON commands and example records conform to the accepted L
 
 test("library response statuses, owner non-disclosure and error envelopes stay consistent", () => {
   const lookupEndpoints = new Set(["getBook", "createBook", "updateBook", "deleteBook", "getBookshelf", "renameBookshelf", "deleteBookshelfAndReassign"]);
+  const libraryErrors = new Set();
   for (const [path, methods] of Object.entries(inventory)) {
     for (const method of methods) {
       const endpoint = operation(path, method);
@@ -242,6 +246,7 @@ test("library response statuses, owner non-disclosure and error envelopes stay c
       if (endpoint.responses[204]) assert.equal(endpoint.responses[204].content, undefined);
       for (const [status, entry] of Object.entries(endpoint.responses)) {
         const reply = entry.$ref ? reference(entry.$ref) : entry;
+        if (Number(status) >= 400) libraryErrors.add(reply);
         assert.deepEqual(reply.headers["Cache-Control"], { $ref: "#/components/headers/NoStore" });
         assert.deepEqual(reply.headers["X-Request-Id"], { $ref: "#/components/headers/RequestId" });
         if (status !== "204") assert.deepEqual(Object.keys(reply.content), [json]);
@@ -255,7 +260,7 @@ test("library response statuses, owner non-disclosure and error envelopes stay c
   for (const name of ["TooManyRequests", "Unavailable"]) {
     assert.equal(reference(responses[name].headers["Retry-After"].$ref), spec.components.headers.RetryAfter);
   }
-  for (const reply of Object.values(responses)) {
+  for (const reply of libraryErrors) {
     const { schema: envelope, example } = reply.content[json];
     assert.equal(reference(envelope.allOf[0].$ref), schemas.Error);
     const variant = (envelope.allOf[1].oneOf ?? [envelope.allOf[1]])
@@ -579,5 +584,119 @@ test("account and administration errors preserve the shared envelope and declare
   for (const value of ["STALE_ACCOUNT_REVISION", "DELETION_REQUEST_CONFLICT", "DELETION_GRACE_EXPIRED",
     "INVITATION_STATE_CONFLICT", "REGISTRATION_CLOSED", "ACCOUNT_STATE_CONFLICT"]) {
     assert.ok(codes.includes(value));
+  }
+});
+
+test("migration routes require owner sessions and compare only the current source expectations", () => {
+  const readiness = operation(libraryCompatibilityPath, "get");
+  const migrate = operation(migrationsPath, "post");
+  assert.deepEqual(readiness.security, [{ applicationSession: [] }]);
+  assert.deepEqual(declaredParameters(libraryCompatibilityPath, "get"), [parameters.ClientBuild]);
+  assert.equal(readiness.requestBody, undefined);
+  assert.deepEqual(migrate.security, [{ applicationSession: [], sessionCsrf: [] }]);
+  assert.deepEqual(declaredParameters(migrationsPath, "post"), [reference(parameters.Origin.$ref), parameters.IdempotencyKey, parameters.ClientBuild]);
+  assert.equal(migrate.requestBody.required, true);
+  assert.equal(migrate.requestBody["x-maxBodyBytes"], 4096);
+  assert.deepEqual(Object.keys(migrate.requestBody.content), [json]);
+  const command = migrate.requestBody.content[json];
+  const shape = reference(command.schema.$ref);
+  assert.equal(shape, schemas.StartLibraryMigration);
+  assert.equal(shape.additionalProperties, false);
+  assert.deepEqual(shape.required, ["expectedGeneration", "expectedLibraryRevision", "expectedSchemaVersion"]);
+  assert.deepEqual(Object.keys(shape.properties), shape.required);
+  assert.deepEqual(Object.keys(command.examples.sourcePreconditions.value), shape.required);
+  assert.equal(reference(shape.properties.expectedGeneration.$ref), schemas.GenerationId);
+  assert.equal(reference(shape.properties.expectedLibraryRevision.$ref), schemas.Revision);
+  const version = reference(shape.properties.expectedSchemaVersion.$ref);
+  assert.equal(version, schemas.PersistedLibrarySchemaVersion);
+  assert.equal(version.type, "integer");
+  assert.equal(version.minimum, 1);
+  assert.equal(version.maximum, Number.MAX_SAFE_INTEGER);
+  assert.equal(version.enum, undefined);
+});
+
+test("migration compatibility distinguishes readiness and update-required conflicts using shared errors", () => {
+  const readiness = operation(libraryCompatibilityPath, "get");
+  const migrate = operation(migrationsPath, "post");
+  assert.equal(reference(readiness.responses[200].content[json].schema.$ref), schemas.LibraryCompatibility);
+  assert.equal(schemas.LibraryCompatibility.additionalProperties, false);
+  assert.deepEqual(schemas.LibraryCompatibility.required, ["status", "schemaVersion", "library"]);
+  assert.deepEqual(schemas.LibraryCompatibility.properties.status.enum, ["COMPATIBLE", "MIGRATION_REQUIRED"]);
+  assert.equal(reference(schemas.LibraryCompatibility.properties.library.$ref), schemas.LibraryMetadata);
+  assert.deepEqual(Object.keys(readiness.responses), ["200", "400", "401", "409", "429", "503"]);
+  assert.deepEqual(Object.keys(migrate.responses), ["202", "400", "401", "403", "409", "415", "429", "503"]);
+  for (const endpoint of [readiness, migrate]) {
+    for (const [status, name] of [[400, "BadRequest"], [401, "Unauthorized"], [429, "TooManyRequests"], [503, "Unavailable"]]) {
+      assert.equal(reference(endpoint.responses[status].$ref), responses[name]);
+    }
+  }
+  assert.equal(reference(migrate.responses[403].$ref), responses.Forbidden);
+  assert.equal(reference(migrate.responses[415].$ref), responses.UnsupportedMediaType);
+  const compatibility = reference(readiness.responses[409].$ref).content[json].schema.allOf;
+  const [migration, noChange] = reference(migrate.responses[409].$ref).content[json].schema.oneOf;
+  const conflict = responses.Conflict.content[json].schema;
+  assert.equal(reference(compatibility[0].$ref), conflict);
+  assert.deepEqual(compatibility[1].properties.code.enum, ["CLIENT_UPDATE_REQUIRED", "LIBRARY_UPDATE_REQUIRED", "LIBRARY_NOT_INITIALIZED"]);
+  assert.equal(reference(migration.allOf[0].$ref), conflict);
+  assert.deepEqual(migration.allOf[1].properties.code.enum, [...compatibility[1].properties.code.enum,
+    "STALE_GENERATION", "STALE_LIBRARY_REVISION", "LIBRARY_BUSY", "IDEMPOTENCY_CONFLICT"]);
+  assert.equal(reference(noChange.allOf[0].$ref), schemas.Error);
+  assert.equal(noChange.allOf[1].properties.code.const, "MIGRATION_NOT_REQUIRED");
+});
+
+test("migration reuses the operation receipt, owner status endpoint and sanitized terminal failure", () => {
+  const receipt = operation(migrationsPath, "post").responses[202];
+  const { schema, example } = receipt.content[json];
+  assert.equal(reference(schema.$ref), schemas.OperationAccepted);
+  assert.equal(example.statusUrl, operationsPath.replace("{operationId}", example.operationId));
+  assert.equal(reference(receipt.headers.Location.$ref), spec.components.headers.OperationLocation);
+  assert.equal(reference(receipt.headers["Retry-After"].$ref), spec.components.headers.RetryAfter);
+  const status = operation(operationsPath, "get");
+  assert.equal(reference(status.responses[404].$ref), responses.NotFound);
+  const result = reference(status.responses[200].content[json].schema.$ref);
+  assert.equal(result, schemas.LibraryOperation);
+  assert.deepEqual(result.properties.kind.enum, ["IMPORT", "EXPORT", "BOOKSHELF_DELETE", "MIGRATION"]);
+  const [pending, completed, failed] = result.oneOf;
+  assert.equal(pending.properties.result, false);
+  assert.equal(failed.properties.result, false);
+  assert.equal(reference(result.properties.failure.$ref), schemas.OperationFailure);
+  assert.ok(failed.if.properties.kind.enum.includes("MIGRATION"));
+  const migration = completed.oneOf.find(({ properties }) => properties.kind.const === "MIGRATION");
+  assert.equal(reference(migration.properties.result.$ref), schemas.LibraryMigrationResult);
+  assert.equal(schemas.LibraryMigrationResult.additionalProperties, false);
+  assert.deepEqual(schemas.LibraryMigrationResult.required, ["sourceSchemaVersion", "targetSchemaVersion", "library"]);
+  assert.equal(reference(schemas.LibraryMigrationResult.properties.library.$ref), schemas.LibraryMetadata);
+});
+
+test("the consolidated WP-016 boundary limits public routes, mutation authority and exposed credentials", () => {
+  const publicPaths = new Set([healthPath, LOGIN_PATH, CALLBACK_PATH, deletionRecoveryPath]);
+  const replaySensitive = new Set([
+    "createBook", "createBookshelf", "deleteBookshelfAndReassign", "createImportUpload", "startLibraryImport",
+    "startLibraryExport", "requestAccountDeletion", "cancelAccountDeletion", "createInvitation", "revokeInvitation",
+    "disableAccount", "enableAccount", "setRegistrationMode", "startLibraryMigration",
+  ]);
+  assert.deepEqual(Object.keys(spec.components.securitySchemes).sort(), ["applicationSession", "sessionCsrf"]);
+  for (const [path, definition] of Object.entries(spec.paths)) {
+    const item = definition.$ref ? reference(definition.$ref) : definition;
+    for (const [method, endpoint] of Object.entries(item)) {
+      if (method === "parameters") continue;
+      const unsafe = method !== "get";
+      const expectedSecurity = publicPaths.has(path) ? [] : [unsafe
+        ? { applicationSession: [], sessionCsrf: [] } : { applicationSession: [] }];
+      assert.deepEqual(endpoint.security ?? [], expectedSecurity, `${method} ${path}`);
+      const inputs = definition.$ref
+        ? (endpoint.parameters ?? []).map((input) => input.$ref ? reference(input.$ref, authName) : input)
+        : declaredParameters(path, method);
+      assert.equal(inputs.some((input) => input.name === "Origin" && input.required && input.schema.const === APPLICATION_ORIGIN), unsafe);
+      assert.equal(inputs.includes(parameters.IdempotencyKey), replaySensitive.has(endpoint.operationId));
+      assert.equal(endpoint["x-requiredRole"], path.startsWith("/api/v1/admin/") ? "ADMIN" : undefined);
+      for (const [status, value] of Object.entries(endpoint.responses)) {
+        const reply = value.$ref ? reference(value.$ref, definition.$ref ? authName : rootName) : value;
+        assert.deepEqual(Object.keys(reply.content ?? {}), ["204", "303"].includes(status) ? [] : [json]);
+      }
+    }
+  }
+  for (const document of Object.values(documents)) {
+    assert.doesNotMatch(JSON.stringify(document), /"(?:access_?token|refresh_?token|id_?token|client_?secret|pkce_?verifier|worker_?credentials|session_?identifier)"\s*:/i);
   }
 });

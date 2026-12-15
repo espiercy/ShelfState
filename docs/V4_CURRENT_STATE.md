@@ -28,7 +28,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). See the [core Library](#wp-016-core-library-contract-checkpoint), [transfer and operation](#wp-016-transfer-and-operation-contract-checkpoint), and [account and administration](#wp-016-account-and-administration-contract-checkpoint) checkpoints. |
+| Active package | [WP-016 — Authoritative OpenAPI and request boundary](V4_IMPLEMENTATION_PLAN.md#wp-016--authoritative-openapi-and-request-boundary). All contract slices are locally verified. Final human acceptance is pending. See the [consolidated checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -92,13 +92,40 @@ returning a result. Deletion replays preserve newer session cookies. Cognito tok
 recovery session identifier uses the existing HttpOnly cookie. Administrative metadata excludes login attributes,
 session state and Library content. The working invitation lifetime is one minute to seven days.
 
-The v1.2.0 OpenAPI entry point has SHA-256 `b32f6d9f461d1de5121456289c5f88c0bc58b1a00b53bc01211a03f539b6d135`.
+The owner accepted this slice at `70e6073`. The v1.2.0 OpenAPI entry point at that commit has SHA-256
+`b32f6d9f461d1de5121456289c5f88c0bc58b1a00b53bc01211a03f539b6d135`.
 All six focused checks passed. OpenAPI 3.1 validation passed, and Draft 2020-12 validation accepted 20 new
 examples and rejected 30 invalid payloads. All 19 accepted path items and 77 accepted components match
 `2088bec`. Independent review tightened transaction-bound recovery freshness, authorization before replay,
 cookie preservation on replay, and registration enforcement at the provisioning commit.
 
-Persisted-library migration remains the final WP-016 endpoint family.
+## WP-016 migration and consolidated contract checkpoint
+
+`GET /api/v1/library/compatibility` reports the active owner's generation, revision and schema version. The
+compatibility decision distinguishes a usable Library, an approved transition that is required, and update-required
+conflicts for unsupported clients or schemas. `POST /api/v1/migrations` requires the active owner session, exact
+Origin, session-bound CSRF, an idempotency key, and matching source schema, generation and revision expectations.
+The server registry supplies the approved transition. The command returns the existing owned `202` operation
+receipt. `GET /api/v1/operations/{operationId}` adds a `MIGRATION` result with source and target versions and
+the Library metadata at activation. Operation expiry and owner lookup retain the same non-disclosing `404`.
+
+Until activation, reads use the currently active generation. The operation validates the complete replacement
+and checks source and writer-fence authority before atomically switching the schema and generation, advancing
+the revision and releasing the fence. Conflicts at acceptance create no operation. A conflict or failure after
+acceptance reports a sanitized terminal status and publishes no staged data. WP-032 owns the version registry,
+approved transitions and migration implementation.
+
+The v1.3.0 OpenAPI entry point has SHA-256 `17065d2bb4fb806696026f8c6b8f96251f248674bf99b938f6b0d90efe371d98`.
+OpenAPI 3.1 validation passed. Draft 2020-12 validated six new contract examples and five synthetic readiness and
+operation payloads, and rejected 26 invalid payloads. All 21 consolidated contract checks and the deployed-auth
+OpenAPI regression passed. The inventory covers 41 operations across 32 path items, including every required
+family in [the implementation plan](V4_IMPLEMENTATION_PLAN.md#f1-minimum-apiv1-contract-inventory).
+All 30 accepted path items and 98 components match `70e6073`. The shared operation schema adds only the
+`MIGRATION` kind and lifecycle cases. Deployed authentication remains unchanged. The consolidated run also
+corrected an older assertion that applied the base Library error shape to composed response schemas.
+
+Independent review clarified migration readiness, pre-acceptance conflicts versus terminal failures, and atomic
+fence release. The contract is ready for final human acceptance.
 
 ## WP-015 Library domain checkpoint
 

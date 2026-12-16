@@ -6,7 +6,11 @@ import { createApplicationSessions } from "../backend/auth/application-session.m
 import {
   createIdempotencyClaim, identifyIdempotentRequest, inspectIdempotency, settleIdempotencyClaim,
 } from "../backend/domain/idempotency.mjs";
+import { PersistenceConflictError } from "../backend/persistence/identity-account-repository.mjs";
+import { createLibraryRepository, SYNTHETIC_IDEMPOTENCY_OPERATION } from "../backend/persistence/library-repository.mjs";
 import { createSession, generateOpaqueIdentifier } from "../contracts/identity-session.mjs";
+import { LIBRARY_ITEM_TYPES, libraryIdempotencyProofKey } from "../contracts/library-persistence.mjs";
+import { createMemoryPort } from "./support/persistence-memory.mjs";
 
 const OWNER = "00000000-0000-4000-8000-000000000001";
 const OTHER = "00000000-0000-4000-8000-000000000002";
@@ -23,6 +27,7 @@ const COMMAND = {
   preconditions: { expectedGeneration: SOURCE, expectedEntityRevision: 2 },
 };
 const NO_CONTENT = { kind: "NO_CONTENT" };
+const TABLE = "library-idempotency-test";
 
 function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", accountVersion = 1 } = {}) {
   const sessionIdentifier = generateOpaqueIdentifier();
@@ -212,4 +217,225 @@ test("unsupported and malformed records fail closed before replay or expiry reus
   const terminal = settleIdempotencyClaim(request, claim, claim.claimId, NO_CONTENT, SETTLED);
   assert.throws(() => inspectIdempotency(request, { ...terminal, state: "FAILED" }, SETTLED), /settlement/);
   assert.throws(() => inspectIdempotency(request, { ...terminal, settledAt: EXPIRED }, SETTLED), /settlement/);
+}));
+
+function syntheticRequest(principal, content = { marker: "synthetic" }) {
+  return identifyIdempotentRequest(principal, {
+    operationType: SYNTHETIC_IDEMPOTENCY_OPERATION, idempotencyKey: KEY, targetId: null, content, preconditions: {},
+  });
+}
+
+function repositoryFixture() {
+  const memory = createMemoryPort();
+  let clock = AT;
+  let transfer = memory.execute;
+  return {
+    memory,
+    repository: createLibraryRepository({ tableName: TABLE, now: () => new Date(clock), execute: (...args) => transfer(...args) }),
+    setClock(at) { clock = at; },
+    intercept(wrapper) { transfer = (operation, input) => wrapper(operation, input, memory.execute); },
+    proofs: () => [...memory.items.values()].filter((item) => item.itemType === LIBRARY_ITEM_TYPES.IDEMPOTENCY_PROOF),
+  };
+}
+
+test("the first synthetic command commits a guarded settlement and one durable proof together", () => withPrincipal(async (principal) => {
+  const { repository, memory, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal, { marker: "private-validated-input" });
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "START" });
+  const claim = await repository.claimIdempotency(request);
+  assert.equal(claim.outcome, "CLAIMED");
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+  const result = await repository.commitSyntheticIdempotencyMutation(request, claim.claimId);
+  assert.deepEqual(result, { kind: "RESOURCE", statusCode: 201, resourceId: proofs()[0].id });
+  const { input: transaction } = memory.calls.find(({ operation }) => operation === "TransactWriteItems");
+  const [{ Put: settlement }, { Put: proof }] = transaction.TransactItems;
+  assert.equal(transaction.TransactItems.length, 2);
+  assert.equal(settlement.Item.pk, proof.Item.pk);
+  assert.equal(proof.Item.sk, libraryIdempotencyProofKey(result.resourceId));
+  assert.equal(proof.ConditionExpression, "attribute_not_exists(#pk)");
+  assert.equal(settlement.ConditionExpression, "#type = :type AND #version = :version AND #fingerprintVersion = :fingerprintVersion"
+    + " AND #fingerprint = :fingerprint AND #claim = :claim AND #state = :pending"
+    + " AND #created = :created AND #expires = :expires AND #expires > :now");
+  assert.equal(settlement.ExpressionAttributeValues[":claim"], claim.claimId);
+  assert.equal(settlement.ExpressionAttributeValues[":fingerprint"], request.fingerprint);
+  assert.equal(settlement.ExpressionAttributeValues[":now"], AT);
+  assert.equal(settlement.Item.state, "COMPLETED");
+  assert.deepEqual(settlement.Item.result, result);
+  assert.ok(!JSON.stringify(transaction).includes("private-validated-input"));
+  assert.ok(memory.calls.filter(({ operation }) => operation === "GetItem").every(({ input }) => input.ConsistentRead));
+  assert.deepEqual(await repository.claimIdempotency(request), { outcome: "REPLAY", result });
+}));
+
+test("competing first claims and duplicate settlements converge on one proof and the original result", () => withPrincipal(async (principal) => {
+  const { repository, memory, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const attempts = await Promise.all([repository.claimIdempotency(request), repository.claimIdempotency(request)]);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "PutItem").length, 2);
+  assert.deepEqual(attempts.map(({ outcome }) => outcome).sort(), ["CLAIMED", "IN_PROGRESS"]);
+  const { claimId } = attempts.find(({ outcome }) => outcome === "CLAIMED");
+  const result = await Promise.all([
+    repository.commitSyntheticIdempotencyMutation(request, claimId), repository.commitSyntheticIdempotencyMutation(request, claimId),
+  ]);
+  assert.deepEqual(result[0], result[1]);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 2);
+  assert.equal(proofs().length, 1);
+  assert.equal(proofs()[0].id, result[0].resourceId);
+}));
+
+test("different inputs conflict against a matching key both before and after settlement", () => withPrincipal(async (principal) => {
+  const { repository, memory } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const other = syntheticRequest(principal, { marker: "another input" });
+  const { claimId } = await repository.claimIdempotency(request);
+  const conflict = { outcome: "CONFLICT", code: "IDEMPOTENCY_CONFLICT" };
+  assert.deepEqual(await repository.claimIdempotency(other), conflict);
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(other, claimId), PersistenceConflictError);
+  await repository.commitSyntheticIdempotencyMutation(request, claimId);
+  assert.deepEqual(await repository.claimIdempotency(other), conflict);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "PutItem").length, 1);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
+}));
+
+test("the retained row expires exactly on schedule and can be replaced without TTL cleanup", () => withPrincipal(async (principal) => {
+  const { repository, memory, setClock, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const first = await repository.claimIdempotency(request);
+  setClock(LAST);
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+  setClock(EXPIRED);
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "EXPIRED", expiredClaimId: first.claimId });
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, first.claimId), PersistenceConflictError);
+  const replacements = await Promise.all([repository.claimIdempotency(request), repository.claimIdempotency(request)]);
+  assert.deepEqual(replacements.map(({ outcome }) => outcome).sort(), ["CLAIMED", "IN_PROGRESS"]);
+  const second = replacements.find(({ outcome }) => outcome === "CLAIMED");
+  assert.notEqual(second.claimId, first.claimId);
+  const puts = memory.calls.filter(({ operation }) => operation === "PutItem");
+  assert.equal(puts.length, 3);
+  for (const { input } of puts.slice(1)) {
+    assert.equal(input.ConditionExpression, "attribute_not_exists(#pk) OR (#type = :type AND #version = :version"
+      + " AND #claim = :priorClaim AND #expires = :priorExpiry AND #expires <= :now)");
+    assert.equal(input.ExpressionAttributeValues[":priorClaim"], first.claimId);
+    assert.equal(input.ExpressionAttributeValues[":priorExpiry"], EXPIRED);
+  }
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, first.claimId), PersistenceConflictError);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 0);
+  await repository.commitSyntheticIdempotencyMutation(request, second.claimId);
+  assert.equal(proofs().length, 1);
+}));
+
+test("the settlement transaction rolls back the proof when the observed claim is superseded before commit", () => withPrincipal(async (principal) => {
+  const { repository, intercept, setClock, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const first = await repository.claimIdempotency(request);
+  let replacement;
+  intercept(async (operation, input, execute) => {
+    if (operation === "TransactWriteItems") {
+      setClock(EXPIRED);
+      replacement = await repository.claimIdempotency(request);
+    }
+    return execute(operation, input);
+  });
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, first.claimId), PersistenceConflictError);
+  assert.equal(replacement.outcome, "CLAIMED");
+  assert.notEqual(replacement.claimId, first.claimId);
+  assert.equal(proofs().length, 0);
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+}));
+
+test("failure of the proof write condition leaves the original claim pending", () => withPrincipal(async (principal) => {
+  const { repository, intercept, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const { claimId } = await repository.claimIdempotency(request);
+  let preexisting;
+  intercept(async (operation, input, execute) => {
+    if (operation === "TransactWriteItems") {
+      const proof = input.TransactItems[1].Put;
+      preexisting = { ...proof.Item, createdAt: "2026-12-14T16:00:00.000Z" };
+      await execute("PutItem", { ...proof, Item: preexisting });
+    }
+    return execute(operation, input);
+  });
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, claimId), PersistenceConflictError);
+  assert.deepEqual(proofs(), [preexisting]);
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+}));
+
+test("a lost claim response returns the original claim only after a strong read proves it", () => withPrincipal(async (principal) => {
+  const { repository, memory, intercept, proofs } = repositoryFixture();
+  let written;
+  intercept(async (operation, input, execute) => {
+    const reply = await execute(operation, input);
+    if (operation === "PutItem" && input.Item.state === "IN_PROGRESS") {
+      written = input.Item;
+      throw new Error("claim response lost");
+    }
+    return reply;
+  });
+  const request = syntheticRequest(principal);
+  const claim = await repository.claimIdempotency(request);
+  assert.deepEqual(claim, { outcome: "CLAIMED", claimId: written.claimId });
+  assert.deepEqual(memory.calls.map(({ operation }) => operation), ["GetItem", "PutItem", "GetItem"]);
+  assert.equal(proofs().length, 0);
+}));
+
+test("a lost transaction response and interrupted reconciliation replay the committed result from a new session", async () => {
+  const { repository, memory, intercept, proofs } = repositoryFixture();
+  const lost = new Error("settlement response lost");
+  let readUnavailable = false;
+  intercept(async (operation, input, execute) => {
+    if (operation === "GetItem" && readUnavailable) {
+      readUnavailable = false;
+      throw new Error("strong read failed");
+    }
+    const reply = await execute(operation, input);
+    if (operation === "TransactWriteItems") {
+      readUnavailable = true;
+      throw lost;
+    }
+    return reply;
+  });
+  await withPrincipal(async (principal) => {
+    const request = syntheticRequest(principal);
+    const { claimId } = await repository.claimIdempotency(request);
+    await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, claimId), (error) => error === lost);
+  });
+  assert.equal(proofs().length, 1);
+  await withPrincipal(async (principal) => {
+    const decision = await repository.claimIdempotency(syntheticRequest(principal));
+    assert.deepEqual(decision, { outcome: "REPLAY", result: { kind: "RESOURCE", statusCode: 201, resourceId: proofs()[0].id } });
+  });
+  assert.equal(memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 1);
+  assert.equal(proofs().length, 1);
+});
+
+test("definitive failure is conditional and replays without a proof mutation", () => withPrincipal(async (principal) => {
+  const { repository, memory, proofs } = repositoryFixture();
+  const request = syntheticRequest(principal);
+  const { claimId } = await repository.claimIdempotency(request);
+  const result = { kind: "ERROR", code: "STALE_LIBRARY_REVISION" };
+  assert.deepEqual(await repository.failIdempotency(request, claimId, result.code), result);
+  assert.deepEqual(await repository.claimIdempotency(request), { outcome: "REPLAY", result });
+  await assert.rejects(repository.commitSyntheticIdempotencyMutation(request, claimId), PersistenceConflictError);
+  assert.equal(memory.calls.filter(({ operation }) => operation === "TransactWriteItems").length, 0);
+  assert.equal(proofs().length, 0);
+}));
+
+test("repository reads require a genuine request and identical keys remain separate across owners", () => withPrincipal(async (owner) => {
+  const { repository, memory, proofs } = repositoryFixture();
+  const own = syntheticRequest(owner);
+  await assert.rejects(repository.getIdempotency({ ...own }), /authenticated server principal/);
+  assert.equal(memory.calls.length, 0);
+  const first = await repository.claimIdempotency(own);
+  await withPrincipal(async (administrator) => {
+    const other = syntheticRequest(administrator);
+    assert.deepEqual(await repository.getIdempotency(other), { outcome: "START" });
+    const second = await repository.claimIdempotency(other);
+    assert.notEqual(second.claimId, first.claimId);
+    await assert.rejects(repository.commitSyntheticIdempotencyMutation(other, first.claimId), PersistenceConflictError);
+    await repository.commitSyntheticIdempotencyMutation(other, second.claimId);
+    assert.equal(proofs()[0].pk, other.pk);
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.deepEqual(await repository.getIdempotency(own), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+  await repository.commitSyntheticIdempotencyMutation(own, first.claimId);
+  assert.deepEqual(new Set(proofs().map(({ pk }) => pk)), new Set([`USER#${OWNER}`, `USER#${OTHER}`]));
 }));

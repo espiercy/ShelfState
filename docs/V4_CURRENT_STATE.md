@@ -29,7 +29,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). See the [request identity checkpoint](#wp-017-request-identity-checkpoint). |
+| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). See the [request identity](#wp-017-request-identity-checkpoint) and [conditional settlement](#wp-017-conditional-settlement-checkpoint) checkpoints. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -57,12 +57,29 @@ references, a no-content marker, or a predefined error code. A resource referenc
 through a stable receipt or reconstruction from the matching validated input and committed metadata. Use a terminal
 error only when the failure is definitive. Superseded claims cannot settle.
 
-All 30 focused protocol and Library regression checks passed. Independent review found no blocking defects and
-clarified the guarantee for retries after expiry.
+The owner accepted this slice at `f8429fe`. All 30 focused protocol and Library regression checks passed.
+Independent review found no blocking defects and clarified the guarantee for retries after expiry.
 
-WP-017 still needs the conditional DynamoDB implementation, atomic coupling to a synthetic command, and real-DynamoDB
-concurrency, cancellation and replay verification. The adapter must condition writes on the live claim identity and
-deadline and condition replacement on the observed expired claim. API integration will document the in-progress reply.
+## WP-017 conditional settlement checkpoint
+
+The [Library repository](../v4/backend/persistence/library-repository.mjs) strongly reads the exact idempotency item
+for a live authenticated request. `PutItem` claims an absent row or conditionally replaces the observed expired claim.
+Successful settlement uses one `TransactWriteItems` request to conditionally settle the live claim and insert one
+owner-scoped synthetic proof row. The proof row has a server-generated ID and carries no request content. A definitive
+failure can conditionally settle to an approved error code. The settlement condition compares the claim identity,
+fingerprint, version, pending state and deadline. The application samples UTC before submitting a write. The conditional
+claim comparison protects against an intervening replacement, and TTL remains cleanup metadata.
+
+An uncertain write gets one exact-key strong read to recover a proven claim or terminal result. A later same-key retry
+can recover the original result if the first read back was unavailable. Failed transaction conditions leave both writes
+unapplied. In-memory checks cover first and replacement claim races, lost responses, rollback and owner isolation.
+All 36 focused and persistence checks and 49 OAuth regression checks passed. Independent review found no blocking
+defects. These tests exercise the application and the in-memory port.
+
+Real DynamoDB concurrency, rollback and lost-response verification remain pending separate authorization.
+The existing unattached Library runtime policy grants staging writes. One bounded development proof requires an approved
+identity with effective exact-scope reads, conditional puts, transactional puts and conditional cleanup of synthetic keys.
+API integration will document the in-progress reply.
 
 ## WP-016 core Library contract checkpoint
 

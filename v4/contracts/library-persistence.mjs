@@ -9,6 +9,7 @@ export const LIBRARY_ITEM_TYPES = Object.freeze({
   BOOK: "Book",
   BOOKSHELF: "Bookshelf",
   IDEMPOTENCY: "Idempotency",
+  IDEMPOTENCY_PROOF: "IdempotencyProof",
 });
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -59,6 +60,10 @@ export function libraryIdempotencyKey(operationType, requestKey) {
 
 export function libraryOperationKey(operationId) {
   return `OPERATION#${uuid(operationId, "library operation ID")}`;
+}
+
+export function libraryIdempotencyProofKey(proofId) {
+  return `IDEMPOTENCY_PROOF#${uuid(proofId, "idempotency proof ID")}`;
 }
 
 export function assertLibraryTimestamp(value) {

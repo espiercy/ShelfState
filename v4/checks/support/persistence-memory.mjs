@@ -1,15 +1,44 @@
 export function createMemoryPort() {
   const items = new Map();
   const calls = [];
-  const compoundKey = (tableName, pk) => tableName + "\u0000" + pk;
+  const compoundKey = (tableName, pk, sk) => tableName + "\u0000" + pk + (sk === undefined ? "" : "\u0000" + sk);
   const conditionalFailure = () => Object.assign(new Error("condition failed"), {
     name: "ConditionalCheckFailedException",
   });
+
+  function libraryPutAllowed(put, item) {
+    const values = put.ExpressionAttributeValues;
+    if (put.ConditionExpression === "attribute_not_exists(#pk)") return item === undefined;
+    if (values && Object.hasOwn(values, ":priorClaim")) {
+      return !item || (item.itemType === values[":type"] && item.contractVersion === values[":version"]
+        && item.claimId === values[":priorClaim"] && item.expiresAt === values[":priorExpiry"] && item.expiresAt <= values[":now"]);
+    }
+    if (values?.[":pending"] === "IN_PROGRESS") {
+      return !!item && item.itemType === values[":type"] && item.contractVersion === values[":version"]
+        && item.fingerprintVersion === values[":fingerprintVersion"] && item.fingerprint === values[":fingerprint"]
+        && item.claimId === values[":claim"] && item.state === values[":pending"] && item.createdAt === values[":created"]
+        && item.expiresAt === values[":expires"] && item.expiresAt > values[":now"];
+    }
+    throw new Error("Unsupported simulated Library put condition.");
+  }
 
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
     if (operation === "TransactWriteItems") {
       const [first, second] = input.TransactItems;
+      if (first?.Put?.Item?.itemType === "Idempotency" && second?.Put?.Item?.itemType === "IdempotencyProof") {
+        const puts = [first.Put, second.Put];
+        const keys = puts.map(({ TableName, Item }) => compoundKey(TableName, Item.pk, Item.sk));
+        const allowed = puts.map((put, index) => libraryPutAllowed(put, items.get(keys[index])));
+        if (allowed.includes(false)) {
+          throw Object.assign(new Error("transaction condition failed"), {
+            name: "TransactionCanceledException",
+            CancellationReasons: allowed.map((matches) => ({ Code: matches ? "None" : "ConditionalCheckFailed" })),
+          });
+        }
+        puts.forEach((put, index) => items.set(keys[index], structuredClone(put.Item)));
+        return {};
+      }
       if (first.Delete) {
         const remove = first.Delete;
         const insert = second.Put;
@@ -46,11 +75,14 @@ export function createMemoryPort() {
       invitation.consumedBy = values[":user"];
       return {};
     }
-    const key = compoundKey(input.TableName, input.Key?.pk ?? input.Item?.pk);
+    const lookup = input.Key ?? input.Item;
+    const key = compoundKey(input.TableName, lookup.pk, lookup.sk);
     const item = items.get(key);
     if (operation === "PutItem") {
       const values = input.ExpressionAttributeValues;
-      if (values?.[":oldIdle"]) {
+      if (input.Item.sk !== undefined) {
+        if (!libraryPutAllowed(input, item)) throw conditionalFailure();
+      } else if (values?.[":oldIdle"]) {
         if (!item || item.userId !== values[":user"] || item.sessionVersion !== values[":version"]
           || item.createdAt !== values[":created"] || item.absoluteExpiresAt !== values[":absolute"]
           || item.idleExpiresAt !== values[":oldIdle"] || item.idleExpiresAt <= values[":now"]

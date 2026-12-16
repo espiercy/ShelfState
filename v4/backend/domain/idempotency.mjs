@@ -106,6 +106,11 @@ function requirePrincipal(principal) {
   if (!isAuthenticatedPrincipal(principal)) throw new TypeError("An authenticated server principal is required.");
 }
 
+export function idempotencyRequestKey(request) {
+  requirePrincipal(principalForRequest.get(request));
+  return { pk: request.pk, sk: request.sk };
+}
+
 // Operation scope, target, normalized content and all required preconditions come from the server command boundary.
 // A bodyless command passes null for content. A collection command passes null for targetId.
 export function identifyIdempotentRequest(principal, command) {

@@ -9,6 +9,10 @@ export function createMemoryPort() {
   function libraryPutAllowed(put, item) {
     const values = put.ExpressionAttributeValues;
     if (put.ConditionExpression === "attribute_not_exists(#pk)") return item === undefined;
+    if (values && Object.hasOwn(values, ":entityRevision")) {
+      return !!item && item.itemType === values[":type"] && item.contractVersion === values[":version"]
+        && item.entityRevision === values[":entityRevision"];
+    }
     if (values && Object.hasOwn(values, ":priorClaim")) {
       return !item || (item.itemType === values[":type"] && item.contractVersion === values[":version"]
         && item.claimId === values[":priorClaim"] && item.expiresAt === values[":priorExpiry"] && item.expiresAt <= values[":now"]);
@@ -34,10 +38,41 @@ export function createMemoryPort() {
       && fence.operationId === values[":operation"] && fence.attemptId === values[":attempt"];
   }
 
+  function fenceAvailable(item, at) {
+    return item.activeOperation === undefined || item.activeOperation?.expiresAt <= at;
+  }
+
+  function checkTransaction(allowed) {
+    if (allowed.includes(false)) {
+      throw Object.assign(new Error("transaction condition failed"), {
+        name: "TransactionCanceledException",
+        CancellationReasons: allowed.map(matches => ({ Code: matches ? "None" : "ConditionalCheckFailed" })),
+      });
+    }
+  }
+
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
     if (operation === "TransactWriteItems") {
       const [first, second] = input.TransactItems;
+      const update = first.Update ?? second.Update;
+      if (update?.UpdateExpression === "SET #revision = #revision + :one REMOVE #fence") {
+        const { TableName, Key, ExpressionAttributeValues: values } = update;
+        const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
+        const entity = input.TransactItems.at(-1).Put;
+        const entityKey = compoundKey(entity.TableName, entity.Item.pk, entity.Item.sk);
+        const allowed = [matchesLibraryControl(control, values) && fenceAvailable(control, values[":now"]),
+          libraryPutAllowed(entity, items.get(entityKey))];
+        const settlement = first.Put;
+        const settlementKey = settlement && compoundKey(settlement.TableName, settlement.Item.pk, settlement.Item.sk);
+        if (settlement) allowed.unshift(libraryPutAllowed(settlement, items.get(settlementKey)));
+        checkTransaction(allowed);
+        control.libraryRevision += values[":one"];
+        delete control.activeOperation;
+        items.set(entityKey, structuredClone(entity.Item));
+        if (settlement) items.set(settlementKey, structuredClone(settlement.Item));
+        return {};
+      }
       if (first?.ConditionCheck?.Key.sk === "CONTROL" && second?.Put?.Item?.itemType === "LibraryGeneration") {
         const { TableName, Key, ExpressionAttributeValues: values } = first.ConditionCheck;
         const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
@@ -45,12 +80,7 @@ export function createMemoryPort() {
         const key = compoundKey(put.TableName, put.Item.pk, put.Item.sk);
         const allowed = [matchesWriterFence(control, values) && control.activeOperation.expiresAt > values[":now"],
           libraryPutAllowed(put, items.get(key))];
-        if (allowed.includes(false)) {
-          throw Object.assign(new Error("transaction condition failed"), {
-            name: "TransactionCanceledException",
-            CancellationReasons: allowed.map(matches => ({ Code: matches ? "None" : "ConditionalCheckFailed" })),
-          });
-        }
+        checkTransaction(allowed);
         items.set(key, structuredClone(put.Item));
         return {};
       }
@@ -58,12 +88,7 @@ export function createMemoryPort() {
         const puts = [first.Put, second.Put];
         const keys = puts.map(({ TableName, Item }) => compoundKey(TableName, Item.pk, Item.sk));
         const allowed = puts.map((put, index) => libraryPutAllowed(put, items.get(keys[index])));
-        if (allowed.includes(false)) {
-          throw Object.assign(new Error("transaction condition failed"), {
-            name: "TransactionCanceledException",
-            CancellationReasons: allowed.map((matches) => ({ Code: matches ? "None" : "ConditionalCheckFailed" })),
-          });
-        }
+        checkTransaction(allowed);
         puts.forEach((put, index) => items.set(keys[index], structuredClone(put.Item)));
         return {};
       }
@@ -137,8 +162,7 @@ export function createMemoryPort() {
       const values = input.ExpressionAttributeValues;
       if (input.Key.sk === "CONTROL") {
         if (input.UpdateExpression === "SET #fence = :fence") {
-          if (!matchesLibraryControl(item, values) || (item.activeOperation !== undefined
-            && !(item.activeOperation?.expiresAt <= values[":now"]))) throw conditionalFailure();
+          if (!matchesLibraryControl(item, values) || !fenceAvailable(item, values[":now"])) throw conditionalFailure();
           item.activeOperation = structuredClone(values[":fence"]);
           return {};
         }

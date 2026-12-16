@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
+import { identifyIdempotentRequest } from "../backend/domain/idempotency.mjs";
 import { createLibraryRepository } from "../backend/persistence/library-repository.mjs";
 import { createIdentityAccountRepository, PersistenceConflictError } from "../backend/persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
@@ -34,6 +35,7 @@ const control = { pk: ownerPk, sk: "CONTROL", contractVersion: 1, itemType: "Lib
   activeOperation: { operationId: OPERATION, attemptId: ATTEMPT, sourceGeneration: SOURCE, sourceLibraryRevision: 4, expiresAt: EXPIRES } };
 const { activeOperation, ...unfencedControl } = control;
 const source = { sourceGeneration: SOURCE, sourceLibraryRevision: 4, operationId: OPERATION };
+const bookWrite = { ...source, expectedEntityRevision: book.entityRevision, item: { ...book, entityRevision: 3 } };
 
 async function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", sessionVersion = 0, at = CLOCK } = {}) {
   const { execute } = createMemoryPort();
@@ -54,7 +56,7 @@ async function collectPages(pages) {
   return collected;
 }
 
-async function seedControl(execute, item = unfencedControl) {
+async function seedLibraryItem(execute, item = unfencedControl) {
   await execute("PutItem", {
     TableName: TABLE, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" },
   });
@@ -171,9 +173,148 @@ test("foreign records, foreign cursors, and repeated cursors fail closed", () =>
   await assert.rejects(collectPages(repeatedCursor.readGenerationPages(owner, SOURCE)), /continuation key/);
 }));
 
+test("an ordinary write conditionally changes the entity and advances CONTROL in one transaction", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, book);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  assert.deepEqual(await repository.commitOrdinaryWrite(owner, bookWrite), { kind: "RESOURCE", statusCode: 200, resourceId: BOOK });
+  const { input } = calls.find(call => call.operation === "TransactWriteItems");
+  const [{ Update: update }, { Put: put }] = input.TransactItems;
+  assert.equal(input.TransactItems.length, 2);
+  assert.deepEqual(update.Key, { pk: ownerPk, sk: "CONTROL" });
+  assert.equal(update.TableName, TABLE);
+  assert.equal(update.ConditionExpression, "#type = :control AND #version = :version AND #generation = :generation"
+    + " AND #revision = :revision AND (attribute_not_exists(#fence) OR #fence.#expiry <= :now)");
+  assert.equal(update.UpdateExpression, "SET #revision = #revision + :one REMOVE #fence");
+  assert.deepEqual(update.ExpressionAttributeValues, {
+    ":control": "LibraryControl", ":version": 1, ":generation": SOURCE, ":revision": 4, ":now": CLOCK, ":one": 1,
+  });
+  assert.equal(put.TableName, TABLE);
+  assert.deepEqual(put.Item, bookWrite.item);
+  assert.equal(put.ConditionExpression, "#type = :type AND #version = :version AND #entityRevision = :entityRevision");
+  assert.equal(put.ExpressionAttributeValues[":entityRevision"], book.entityRevision);
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), bookWrite.item);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  await assert.rejects(repository.acquireWriterFence(owner, source), PersistenceConflictError);
+}));
+
+test("a writer fence acquired after the CONTROL read rejects the entire ordinary transaction", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, book);
+  const fenceRepository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  assert.deepEqual(await fenceRepository.getControl(owner), unfencedControl);
+  let fence;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: async (operation, input) => {
+    if (operation === "TransactWriteItems") fence = await fenceRepository.acquireWriterFence(owner, source);
+    return execute(operation, input);
+  } });
+  await assert.rejects(repository.commitOrdinaryWrite(owner, bookWrite), PersistenceConflictError);
+  assert.ok(fence);
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), book);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeOperation: fence });
+}));
+
+test("an ordinary write can remove an expired fence and advance CONTROL at the expiry boundary", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  await seedLibraryItem(execute, book);
+  let clock = "2026-12-13T18:59:59.999Z";
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
+  await assert.rejects(repository.commitOrdinaryWrite(owner, bookWrite), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), control);
+  clock = EXPIRES;
+  await repository.commitOrdinaryWrite(owner, bookWrite);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), bookWrite.item);
+  await assert.rejects(repository.renewWriterFence(owner, activeOperation), PersistenceConflictError);
+}));
+
+test("stale generation, Library revision, and entity revision each reject an ordinary write atomically", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  const inactiveBook = { ...book, generationId: STAGED, sk: libraryBookKey(STAGED, BOOK) };
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, book);
+  await seedLibraryItem(execute, inactiveBook);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await assert.rejects(repository.commitOrdinaryWrite(owner, { ...bookWrite, sourceGeneration: STAGED,
+    item: { ...inactiveBook, entityRevision: 3 } }), PersistenceConflictError);
+  await assert.rejects(repository.commitOrdinaryWrite(owner, { ...bookWrite, sourceLibraryRevision: 3 }), PersistenceConflictError);
+  await assert.rejects(repository.commitOrdinaryWrite(owner, { ...bookWrite, expectedEntityRevision: 1, item: book }), PersistenceConflictError);
+  await assert.rejects(repository.commitOrdinaryWrite(owner, { ...bookWrite, sourceLibraryRevision: Number.MAX_SAFE_INTEGER }), /revision/);
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), book);
+  assert.deepEqual(await repository.getBook(owner, STAGED, BOOK), inactiveBook);
+  assert.deepEqual(await repository.getControl(owner), unfencedControl);
+}));
+
+test("ordinary writes keep entity and idempotency keys inside the authenticated owner's partition", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  const otherPk = libraryPartitionKey(OTHER);
+  const otherControl = { ...unfencedControl, pk: otherPk };
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, book);
+  await seedLibraryItem(execute, otherControl);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const request = identifyIdempotentRequest(owner, {
+    operationType: "book.update", idempotencyKey: "owner-write", targetId: BOOK, content: {}, preconditions: {},
+  });
+  const { claimId } = await repository.claimIdempotency(request);
+  await withPrincipal(async other => {
+    await assert.rejects(repository.commitOrdinaryWrite(other, bookWrite), /requested key/);
+    const ownWrite = { ...bookWrite, item: { ...bookWrite.item, pk: otherPk } };
+    await assert.rejects(repository.commitOrdinaryWrite(other, { ...ownWrite, idempotency: { request, claimId } }), /scope/);
+    await assert.rejects(repository.commitOrdinaryWrite(other, ownWrite), PersistenceConflictError);
+    assert.deepEqual(await repository.getControl(other), otherControl);
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), book);
+  assert.deepEqual(await repository.getControl(owner), unfencedControl);
+  assert.equal((await repository.getIdempotency(request)).outcome, "IN_PROGRESS");
+}));
+
+test("idempotent creation settles with the fenced write and recovers the receipt after a lost response", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  let clock = CLOCK;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(clock), execute: async (operation, input) => {
+    const reply = await execute(operation, input);
+    if (operation === "TransactWriteItems") throw new Error("response lost after commit");
+    return reply;
+  } });
+  const request = identifyIdempotentRequest(owner, {
+    operationType: "bookshelf.create", idempotencyKey: "fenced-create", targetId: null,
+    content: { name: "New shelf" }, preconditions: { expectedGeneration: SOURCE },
+  });
+  const { claimId } = await repository.claimIdempotency(request);
+  const write = { ...source, item: { ...shelf, name: "New shelf" }, idempotency: { request, claimId } };
+  await assert.rejects(repository.commitOrdinaryWrite(owner, write), PersistenceConflictError);
+  assert.equal(await repository.getBookshelf(owner, SOURCE, SHELF), undefined);
+  assert.deepEqual(await repository.getControl(owner), control);
+  assert.equal((await repository.getIdempotency(request)).outcome, "IN_PROGRESS");
+
+  clock = EXPIRES;
+  const receipt = { kind: "RESOURCE", statusCode: 201, resourceId: SHELF };
+  assert.deepEqual(await repository.commitOrdinaryWrite(owner, write), receipt);
+  assert.deepEqual(await repository.commitOrdinaryWrite(owner, write), receipt);
+  const transactions = calls.filter(call => call.operation === "TransactWriteItems");
+  assert.equal(transactions.length, 2);
+  for (const { input } of transactions) {
+    assert.equal(input.TransactItems.length, 3);
+    const [{ Put: settlement }, { Update: update }, { Put: insert }] = input.TransactItems;
+    assert.equal(settlement.Item.pk, update.Key.pk);
+    assert.equal(settlement.ExpressionAttributeValues[":claim"], claimId);
+    assert.deepEqual(settlement.Item.result, receipt);
+    assert.deepEqual(insert.Item, write.item);
+    assert.equal(insert.ConditionExpression, "attribute_not_exists(#pk)");
+  }
+  assert.deepEqual(await repository.getIdempotency(request), { outcome: "REPLAY", result: receipt });
+  assert.deepEqual(await repository.getBookshelf(owner, SOURCE, SHELF), write.item);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+}));
+
 test("two writer-fence acquisitions against the same CONTROL snapshot have one winner", () => withPrincipal(async owner => {
   const { execute, calls } = createMemoryPort();
-  await seedControl(execute);
+  await seedLibraryItem(execute);
   const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
   const observed = await repository.getControl(owner);
   const contenders = { operationId: OPERATION, sourceGeneration: observed.activeGeneration, sourceLibraryRevision: observed.libraryRevision };
@@ -206,7 +347,7 @@ test("writer-fence acquisition conflicts on a changed generation, changed revisi
   const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
   await assert.rejects(repository.acquireWriterFence(owner, source), PersistenceConflictError);
   assert.equal(await repository.getControl(owner), undefined);
-  await seedControl(execute, { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
+  await seedLibraryItem(execute, { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
   await assert.rejects(repository.acquireWriterFence(owner, { ...source, sourceLibraryRevision: 5 }), PersistenceConflictError);
   await assert.rejects(repository.acquireWriterFence(owner, { ...source, sourceGeneration: STAGED }), PersistenceConflictError);
   assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
@@ -214,7 +355,7 @@ test("writer-fence acquisition conflicts on a changed generation, changed revisi
 
 test("renewal extends the current fence once for the observed expiry and release clears only the fence", () => withPrincipal(async owner => {
   const { execute, calls } = createMemoryPort();
-  await seedControl(execute);
+  await seedLibraryItem(execute);
   let clock = CLOCK;
   const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
   const fence = await repository.acquireWriterFence(owner, source);
@@ -242,7 +383,7 @@ test("renewal extends the current fence once for the observed expiry and release
 
 test("an expired fence can be taken over and its superseded attempt can no longer renew, release, or stage", () => withPrincipal(async owner => {
   const { execute } = createMemoryPort();
-  await seedControl(execute, control);
+  await seedLibraryItem(execute, control);
   let clock = "2026-12-13T18:59:59.999Z";
   const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
   await assert.rejects(repository.acquireWriterFence(owner, source), PersistenceConflictError);
@@ -263,8 +404,8 @@ test("an expired fence can be taken over and its superseded attempt can no longe
 test("another owner cannot renew, release, or stage under a foreign writer fence", () => withPrincipal(async owner => {
   const { execute } = createMemoryPort();
   const otherControl = { ...unfencedControl, pk: libraryPartitionKey(OTHER) };
-  await seedControl(execute);
-  await seedControl(execute, otherControl);
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, otherControl);
   const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
   const fence = await repository.acquireWriterFence(owner, source);
   await assert.rejects(repository.releaseWriterFence({ ...owner }, fence), /server principal/);

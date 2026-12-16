@@ -30,7 +30,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [writer-fence lifecycle checkpoint](#wp-018-writer-fence-lifecycle-checkpoint). |
+| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [writer-fence lifecycle](#wp-018-writer-fence-lifecycle-checkpoint) and [ordinary-write fencing](#wp-018-ordinary-write-fencing-checkpoint) checkpoints. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -47,9 +47,25 @@ Expiry comparisons use server UTC sampled before request dispatch. A renewal or 
 can commit after the wall-clock deadline if takeover has yet to commit. Once a successor acquires the fence, the attempt
 condition rejects subsequent writes by the superseded holder. TTL does not participate in these decisions.
 
-All 31 local Library persistence, persistence-contract and package-boundary checks passed. Independent review found no
-blocking defects. Ordinary-write fencing, generation activation and mandatory real-DynamoDB race verification remain
-open. Runtime integration also requires scoped `UpdateItem` permission for the CONTROL changes.
+The owner accepted Slice 1 at `e86efd6`. All 31 local Library persistence, persistence-contract and package-boundary
+checks passed. Independent review found no blocking defects.
+
+## WP-018 ordinary-write fencing checkpoint
+
+Slice 2 adds a persistence primitive for a single validated Book or Bookshelf put. One transaction requires the
+authenticated owner's expected active generation and library revision and an absent or expired writer fence. The
+conditional CONTROL update advances `libraryRevision` once and removes any expired fence. The entity put requires
+an absent row for creation or the expected entity revision for replacement. Expiry uses server UTC sampled before
+dispatch, with equality treated as expired.
+
+Creation requires a WP-017 claim. When the command uses a claim, the same transaction settles it with the entity put
+and CONTROL update. A matching replay or recovery after a lost response returns the stored receipt. The trusted command
+caller supplies both the row and the request identity from the same validated command.
+
+All 56 local persistence, idempotency and package-boundary checks passed, plus the focused staging-policy regression.
+Independent review found no blocking defects. Generation activation and mandatory real-DynamoDB race verification
+remain open. Runtime integration still requires scoped `UpdateItem` permission for CONTROL and effective permissions
+for the transactional entity and settlement puts.
 
 ## WP-017 request identity checkpoint
 

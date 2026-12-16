@@ -4,7 +4,7 @@ import {
   createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
 import {
-  assertLibraryRevision, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
+  assertLibraryRevision, assertLibraryTimestamp, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
   libraryBookKey, libraryBookshelfKey, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
   libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem, parseLibraryOperationFence, validateLibraryGenerationId,
 } from "../../contracts/library-persistence.mjs";
@@ -14,6 +14,7 @@ const PAGE_SIZE = 100;
 const WRITER_FENCE_LEASE_MS = 60_000;
 const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
+const SYNTHETIC_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`;
 
 function putIfAbsent(tableName, item) {
   return {
@@ -83,6 +84,16 @@ function controlCondition(tableName, pk, { sourceGeneration, sourceLibraryRevisi
   };
 }
 
+function availableFenceCondition(tableName, pk, source, at) {
+  const control = controlCondition(tableName, pk, source);
+  return {
+    ...control,
+    ConditionExpression: control.ConditionExpression + " AND (attribute_not_exists(#fence) OR #fence.#expiry <= :now)",
+    ExpressionAttributeNames: { ...control.ExpressionAttributeNames, "#expiry": "expiresAt" },
+    ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":now": at },
+  };
+}
+
 function ownedFenceCondition(tableName, pk, fence) {
   const control = controlCondition(tableName, pk, fence);
   return {
@@ -95,6 +106,18 @@ function ownedFenceCondition(tableName, pk, fence) {
     },
     ExpressionAttributeValues: {
       ...control.ExpressionAttributeValues, ":operation": fence.operationId, ":attempt": fence.attemptId,
+    },
+  };
+}
+
+function putOrdinaryEntity(tableName, entity, expectedRevision) {
+  if (expectedRevision === undefined) return putIfAbsent(tableName, entity);
+  return {
+    TableName: tableName, Item: entity,
+    ConditionExpression: "#type = :type AND #version = :version AND #entityRevision = :entityRevision",
+    ExpressionAttributeNames: { "#type": "itemType", "#version": "contractVersion", "#entityRevision": "entityRevision" },
+    ExpressionAttributeValues: {
+      ":type": entity.itemType, ":version": LIBRARY_CONTRACT_VERSION, ":entityRevision": expectedRevision,
     },
   };
 }
@@ -129,6 +152,10 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     }
   }
 
+  function transactWrite(items) {
+    return execute("TransactWriteItems", { ClientRequestToken: randomUUID(), TransactItems: items });
+  }
+
   async function readIdempotency(request) {
     const { pk, sk } = idempotencyRequestKey(request);
     const item = await getStrong(pk, sk);
@@ -151,14 +178,12 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       throw new PersistenceConflictError("Idempotency claim is no longer eligible for settlement.");
     }
 
-    const { result, mutation } = buildResult(item.pk, at);
+    const { result, writes = [] } = buildResult(item.pk, at);
     const terminal = settleIdempotencyClaim(request, item, claimId, result, at);
     const put = putIdempotencySettlement(tableName, terminal);
     try {
-      if (mutation) {
-        await execute("TransactWriteItems", {
-          ClientRequestToken: randomUUID(), TransactItems: [{ Put: put }, { Put: putIfAbsent(tableName, mutation) }],
-        });
+      if (writes.length) {
+        await transactWrite([{ Put: put }, ...writes]);
       } else {
         await execute("PutItem", put);
       }
@@ -206,19 +231,68 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
 
     async commitSyntheticIdempotencyMutation(request, claimId) {
       const { sk } = idempotencyRequestKey(request);
-      if (!sk.startsWith(`IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`)) {
+      if (!sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)) {
         throw new TypeError("A synthetic idempotency operation is required.");
       }
       return settleIdempotency(request, claimId, "RESOURCE", (pk, at) => {
         const id = randomUUID();
+        const proof = {
+          pk, sk: libraryIdempotencyProofKey(id), itemType: LIBRARY_ITEM_TYPES.IDEMPOTENCY_PROOF,
+          contractVersion: LIBRARY_CONTRACT_VERSION, id, createdAt: at,
+        };
         return {
           result: { kind: "RESOURCE", statusCode: 201, resourceId: id },
-          mutation: {
-            pk, sk: libraryIdempotencyProofKey(id), itemType: LIBRARY_ITEM_TYPES.IDEMPOTENCY_PROOF,
-            contractVersion: LIBRARY_CONTRACT_VERSION, id, createdAt: at,
-          },
+          writes: [{ Put: putIfAbsent(tableName, proof) }],
         };
       });
+    },
+
+    // The caller supplies a validated server-side entity and the preconditions used to prepare it.
+    async commitOrdinaryWrite(principal, { sourceGeneration, sourceLibraryRevision, expectedEntityRevision, item, idempotency }) {
+      const pk = ownerPartition(principal);
+      assertLibraryRevision(sourceLibraryRevision);
+      assertLibraryRevision(sourceLibraryRevision + 1);
+      validateLibraryGenerationId(sourceGeneration);
+      const entity = parseLibraryGenerationItem(item, pk, sourceGeneration);
+      if (entity.itemType !== LIBRARY_ITEM_TYPES.BOOK && entity.itemType !== LIBRARY_ITEM_TYPES.BOOKSHELF) {
+        throw new TypeError("Ordinary writes require a Library entity.");
+      }
+      const creating = expectedEntityRevision === undefined;
+      if (!creating) assertLibraryRevision(expectedEntityRevision);
+      if (entity.entityRevision !== (creating ? 0 : expectedEntityRevision + 1)) {
+        throw new TypeError("Invalid next Library entity revision.");
+      }
+      if (creating && idempotency === undefined) throw new TypeError("Library entity creation requires an idempotency claim.");
+
+      const result = Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
+      const put = putOrdinaryEntity(tableName, entity, expectedEntityRevision);
+      const buildWrites = at => {
+        assertLibraryTimestamp(at);
+        const control = availableFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision }, at);
+        return [{ Update: {
+          ...control,
+          UpdateExpression: "SET #revision = #revision + :one REMOVE #fence",
+          ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":one": 1 },
+        } }, { Put: put }];
+      };
+
+      if (idempotency !== undefined) {
+        const { request, claimId } = idempotency;
+        const key = idempotencyRequestKey(request);
+        if (key.pk !== pk || key.sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)) {
+          throw new TypeError("Invalid ordinary Library idempotency scope.");
+        }
+        return settleIdempotency(request, claimId, result.kind, (_pk, at) => ({ result, writes: buildWrites(at) }));
+      }
+
+      const writes = buildWrites(now().toISOString());
+      try {
+        await transactWrite(writes);
+      } catch (error) {
+        if (isTransactionContention(error)) throw new PersistenceConflictError("Ordinary Library write could not be committed.");
+        throw error;
+      }
+      return result;
     },
 
     async getControl(principal) {
@@ -234,13 +308,11 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         operationId, attemptId: randomUUID(), sourceGeneration, sourceLibraryRevision,
         expiresAt: new Date(clock.getTime() + WRITER_FENCE_LEASE_MS).toISOString(),
       });
-      const control = controlCondition(tableName, pk, fence);
+      const condition = availableFenceCondition(tableName, pk, fence, clock.toISOString());
       await updateWriterFence({
-        ...control,
-        ConditionExpression: control.ConditionExpression + " AND (attribute_not_exists(#fence) OR #fence.#expiry <= :now)",
+        ...condition,
         UpdateExpression: "SET #fence = :fence",
-        ExpressionAttributeNames: { ...control.ExpressionAttributeNames, "#expiry": "expiresAt" },
-        ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":now": clock.toISOString(), ":fence": fence },
+        ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":fence": fence },
       });
       return fence;
     },
@@ -322,21 +394,15 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       const item = createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt: clock });
       const condition = ownedFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision, operationId, attemptId });
       try {
-        await execute("TransactWriteItems", {
-          ClientRequestToken: randomUUID(),
-          TransactItems: [
-            { ConditionCheck: {
-              ...condition,
-              ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`,
-              ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
-              ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":now": clock },
-            } },
-            { Put: {
-              TableName: tableName, Item: item, ConditionExpression: "attribute_not_exists(#pk)",
-              ExpressionAttributeNames: { "#pk": "pk" },
-            } },
-          ],
-        });
+        await transactWrite([
+          { ConditionCheck: {
+            ...condition,
+            ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`,
+            ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
+            ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":now": clock },
+          } },
+          { Put: putIfAbsent(tableName, item) },
+        ]);
       } catch (error) {
         if (isTransactionContention(error)) {
           throw new PersistenceConflictError("Staged library generation could not be created.");

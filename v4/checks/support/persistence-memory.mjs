@@ -38,6 +38,16 @@ export function createMemoryPort() {
       && fence.operationId === values[":operation"] && fence.attemptId === values[":attempt"];
   }
 
+  function matchesLiveWriterFence(item, values) {
+    return matchesWriterFence(item, values) && item.activeOperation.expiresAt > values[":now"];
+  }
+
+  function matchesStagedGeneration(item, values) {
+    return !!item && item.itemType === values[":type"] && item.contractVersion === values[":version"]
+      && item.generationId === values[":generation"] && item.operationId === values[":operation"]
+      && item.attemptId === values[":attempt"] && item.activation === undefined;
+  }
+
   function fenceAvailable(item, at) {
     return item.activeOperation === undefined || item.activeOperation?.expiresAt <= at;
   }
@@ -55,6 +65,29 @@ export function createMemoryPort() {
     calls.push(structuredClone({ input, operation }));
     if (operation === "TransactWriteItems") {
       const [first, second] = input.TransactItems;
+      if (second?.Update?.UpdateExpression === "SET #readyAt = if_not_exists(#readyAt, :now)") {
+        const check = first.ConditionCheck;
+        const control = items.get(compoundKey(check.TableName, check.Key.pk, check.Key.sk));
+        const { TableName, Key, ExpressionAttributeValues: values } = second.Update;
+        const generation = items.get(compoundKey(TableName, Key.pk, Key.sk));
+        checkTransaction([matchesLiveWriterFence(control, check.ExpressionAttributeValues),
+          matchesStagedGeneration(generation, values) && generation.createdAt <= values[":now"]]);
+        if (generation.readyAt === undefined) generation.readyAt = values[":now"];
+        return {};
+      }
+      if (second?.Update?.UpdateExpression === "SET #activation = :activation") {
+        const controlUpdate = first.Update;
+        const control = items.get(compoundKey(controlUpdate.TableName, controlUpdate.Key.pk, controlUpdate.Key.sk));
+        const { TableName, Key, ExpressionAttributeValues: values } = second.Update;
+        const generation = items.get(compoundKey(TableName, Key.pk, Key.sk));
+        checkTransaction([matchesLiveWriterFence(control, controlUpdate.ExpressionAttributeValues),
+          matchesStagedGeneration(generation, values) && generation.readyAt <= values[":now"]]);
+        control.activeGeneration = controlUpdate.ExpressionAttributeValues[":nextGeneration"];
+        control.libraryRevision = controlUpdate.ExpressionAttributeValues[":nextRevision"];
+        delete control.activeOperation;
+        generation.activation = structuredClone(values[":activation"]);
+        return {};
+      }
       const update = first.Update ?? second.Update;
       if (update?.UpdateExpression === "SET #revision = #revision + :one REMOVE #fence") {
         const { TableName, Key, ExpressionAttributeValues: values } = update;
@@ -78,7 +111,7 @@ export function createMemoryPort() {
         const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
         const put = second.Put;
         const key = compoundKey(put.TableName, put.Item.pk, put.Item.sk);
-        const allowed = [matchesWriterFence(control, values) && control.activeOperation.expiresAt > values[":now"],
+        const allowed = [matchesLiveWriterFence(control, values),
           libraryPutAllowed(put, items.get(key))];
         checkTransaction(allowed);
         items.set(key, structuredClone(put.Item));

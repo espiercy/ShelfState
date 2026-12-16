@@ -136,5 +136,22 @@ export function parseLibraryGenerationItem(item, pk, generationId) {
   }
   if (item.generationId !== generationId) throw new TypeError("Library item has the wrong generation.");
   assertLibraryTimestamp(item.createdAt);
+  if (type === LIBRARY_ITEM_TYPES.GENERATION) {
+    const { readyAt, activation } = item;
+    if (readyAt !== undefined) {
+      assertLibraryTimestamp(readyAt);
+      if (readyAt < item.createdAt) throw new TypeError("Library generation readiness predates staging.");
+    }
+    if (activation !== undefined) {
+      const { previousGeneration, libraryRevision, activatedAt } = activation;
+      validateLibraryGenerationId(previousGeneration);
+      assertLibraryRevision(libraryRevision);
+      assertLibraryTimestamp(activatedAt);
+      if (previousGeneration === generationId || libraryRevision === 0 || readyAt === undefined || activatedAt < readyAt) {
+        throw new TypeError("Invalid Library generation activation receipt.");
+      }
+      return Object.freeze({ ...item, activation: Object.freeze({ previousGeneration, libraryRevision, activatedAt }) });
+    }
+  }
   return Object.freeze({ ...item });
 }

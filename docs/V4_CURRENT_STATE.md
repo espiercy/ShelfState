@@ -30,7 +30,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [writer-fence lifecycle](#wp-018-writer-fence-lifecycle-checkpoint) and [ordinary-write fencing](#wp-018-ordinary-write-fencing-checkpoint) checkpoints. |
+| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [generation activation checkpoint](#wp-018-generation-activation-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -62,10 +62,26 @@ Creation requires a WP-017 claim. When the command uses a claim, the same transa
 and CONTROL update. A matching replay or recovery after a lost response returns the stored receipt. The trusted command
 caller supplies both the row and the request identity from the same validated command.
 
-All 56 local persistence, idempotency and package-boundary checks passed, plus the focused staging-policy regression.
-Independent review found no blocking defects. Generation activation and mandatory real-DynamoDB race verification
-remain open. Runtime integration still requires scoped `UpdateItem` permission for CONTROL and effective permissions
-for the transactional entity and settlement puts.
+The owner accepted Slice 2 at `15b2a60`. All 56 local persistence, idempotency and package-boundary checks passed,
+plus the focused staging-policy regression. Independent review found no blocking defects.
+
+## WP-018 generation activation checkpoint
+
+The staging workflow records readiness after it has written and validated the full generation. The repository records
+readiness on the owner's generation metadata only under the matching live CONTROL fence. Activation then checks that
+same ready generation, operation and attempt and the expected active generation and library revision. One transaction
+switches `activeGeneration`, increments `libraryRevision`, releases the fence and records an activation receipt on the
+target generation. Prior-generation data stays in place for rollback and later retention handling.
+
+A strongly consistent read can recover the receipt after a duplicate delivery or lost response. Recovery matches the
+owner, target generation, operation, attempt and source expectations and performs no further transition. Command
+initiation retains the WP-017 idempotency contract. Expiry uses server UTC sampled before dispatch. A request dispatched
+while the fence is live can commit after the wall-clock deadline if a takeover or other conflicting write has yet to commit.
+
+All 62 local Library persistence, idempotency, persistence-contract and package-boundary checks passed. Independent
+review found no blocking defects. The workflow remains responsible for validating and finishing staging before recording
+readiness. Scoped runtime `UpdateItem` permission for CONTROL and generation metadata and mandatory real-DynamoDB race
+verification remain open.
 
 ## WP-017 request identity checkpoint
 

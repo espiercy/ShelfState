@@ -36,6 +36,7 @@ const control = { pk: ownerPk, sk: "CONTROL", contractVersion: 1, itemType: "Lib
 const { activeOperation, ...unfencedControl } = control;
 const source = { sourceGeneration: SOURCE, sourceLibraryRevision: 4, operationId: OPERATION };
 const bookWrite = { ...source, expectedEntityRevision: book.entityRevision, item: { ...book, entityRevision: 3 } };
+const activationRequest = { generationId: STAGED, fence: activeOperation };
 
 async function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", sessionVersion = 0, at = CLOCK } = {}) {
   const { execute } = createMemoryPort();
@@ -454,4 +455,145 @@ test("staging atomically checks the owner's live CONTROL fence and conditionally
     CancellationReasons: [{ Code: "ValidationError" }] });
   await assert.rejects(repository.stageGeneration(owner, params), error => error === cancellation);
   assert.equal(calls.length, 3);
+}));
+
+test("activation atomically switches CONTROL to the ready generation and leaves the previous data retained", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  await seedLibraryItem(execute, book);
+  const stagedBook = { ...book, generationId: STAGED, sk: libraryBookKey(STAGED, BOOK) };
+  await seedLibraryItem(execute, stagedBook);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await repository.markGenerationReady(owner, activationRequest);
+  assert.deepEqual(await repository.getControl(owner), control);
+  await assert.rejects(repository.commitOrdinaryWrite(owner, bookWrite), PersistenceConflictError);
+
+  const receipt = { previousGeneration: SOURCE, libraryRevision: 5, activatedAt: CLOCK };
+  assert.deepEqual(await repository.activateGeneration(owner, activationRequest), { activeGeneration: STAGED, ...receipt });
+  const [ready, activation] = calls.filter(call => call.operation === "TransactWriteItems" && call.input.TransactItems[1]?.Update)
+    .map(call => call.input.TransactItems);
+  const liveCondition = "#type = :control AND #version = :version AND #generation = :generation AND #revision = :revision"
+    + " AND #fence.#source = :generation AND #fence.#sourceRevision = :revision"
+    + " AND #fence.#operation = :operation AND #fence.#attempt = :attempt AND #fence.#expiry > :now";
+  const generationCondition = "#type = :type AND #version = :version AND #generation = :generation"
+    + " AND #operation = :operation AND #attempt = :attempt AND attribute_not_exists(#activation)";
+  assert.equal(ready.length, 2);
+  assert.deepEqual(ready[0].ConditionCheck.Key, { pk: ownerPk, sk: "CONTROL" });
+  assert.equal(ready[0].ConditionCheck.ConditionExpression, liveCondition);
+  assert.equal(ready[1].Update.ConditionExpression, generationCondition + " AND #createdAt <= :now");
+  assert.equal(ready[1].Update.UpdateExpression, "SET #readyAt = if_not_exists(#readyAt, :now)");
+  assert.equal(activation.length, 2);
+  const [{ Update: update }, { Update: metadata }] = activation;
+  assert.deepEqual(update.Key, { pk: ownerPk, sk: "CONTROL" });
+  assert.equal(update.ConditionExpression, liveCondition);
+  assert.equal(update.UpdateExpression, "SET #generation = :nextGeneration, #revision = :nextRevision REMOVE #fence");
+  assert.deepEqual(update.ExpressionAttributeValues, {
+    ":control": "LibraryControl", ":version": 1, ":generation": SOURCE, ":revision": 4, ":operation": OPERATION,
+    ":attempt": ATTEMPT, ":now": CLOCK, ":nextGeneration": STAGED, ":nextRevision": 5,
+  });
+  assert.deepEqual(metadata.Key, { pk: ownerPk, sk: libraryGenerationKey(STAGED) });
+  assert.equal(metadata.ConditionExpression, generationCondition + " AND #readyAt <= :now");
+  assert.deepEqual(metadata.ExpressionAttributeValues[":activation"], receipt);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
+  assert.deepEqual((await repository.getGeneration(owner, STAGED)).activation, receipt);
+  await assert.rejects(repository.commitOrdinaryWrite(owner, { ...bookWrite, sourceLibraryRevision: 5 }), PersistenceConflictError);
+  assert.deepEqual(await repository.getBook(owner, SOURCE, BOOK), book);
+  await repository.commitOrdinaryWrite(owner, { ...bookWrite, sourceGeneration: STAGED,
+    sourceLibraryRevision: 5, item: { ...stagedBook, entityRevision: 3 } });
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 6 });
+}));
+
+test("missing or unfinished staging rolls back activation and leaves the live fence in place", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await assert.rejects(repository.markGenerationReady(owner, activationRequest), PersistenceConflictError);
+  await assert.rejects(repository.activateGeneration(owner, activationRequest), PersistenceConflictError);
+  const staged = await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await assert.rejects(repository.activateGeneration(owner, activationRequest), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), control);
+  assert.deepEqual(await repository.getGeneration(owner, STAGED), staged);
+}));
+
+test("activation rejects stale source generation and revision even for a ready target", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const staged = await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await repository.markGenerationReady(owner, activationRequest);
+  await assert.rejects(repository.activateGeneration(owner, { ...activationRequest,
+    fence: { ...activeOperation, sourceGeneration: OTHER } }), PersistenceConflictError);
+  await assert.rejects(repository.activateGeneration(owner, { ...activationRequest,
+    fence: { ...activeOperation, sourceLibraryRevision: 3 } }), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), control);
+  assert.deepEqual(await repository.getGeneration(owner, STAGED), { ...staged, readyAt: CLOCK });
+}));
+
+test("activation rejects expired attempts and prevents a successor from publishing their staged data", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  let clock = CLOCK;
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
+  await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await repository.markGenerationReady(owner, activationRequest);
+  const ready = await repository.getGeneration(owner, STAGED);
+  clock = EXPIRES;
+  await assert.rejects(repository.markGenerationReady(owner, activationRequest), PersistenceConflictError);
+  await assert.rejects(repository.activateGeneration(owner, activationRequest), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), control);
+
+  const successor = await repository.acquireWriterFence(owner, source);
+  const successorRequest = { ...activationRequest, fence: successor };
+  await assert.rejects(repository.activateGeneration(owner, activationRequest), PersistenceConflictError);
+  await assert.rejects(repository.markGenerationReady(owner, successorRequest), PersistenceConflictError);
+  await assert.rejects(repository.activateGeneration(owner, successorRequest), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeOperation: successor });
+  assert.deepEqual(await repository.getGeneration(owner, STAGED), ready);
+}));
+
+test("activation never uses staged metadata from another owner even with matching IDs", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  const otherControl = { ...control, pk: libraryPartitionKey(OTHER) };
+  await seedLibraryItem(execute, control);
+  await seedLibraryItem(execute, otherControl);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const staged = await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await repository.markGenerationReady(owner, activationRequest);
+  await withPrincipal(async other => {
+    await assert.rejects(repository.markGenerationReady(other, activationRequest), PersistenceConflictError);
+    await assert.rejects(repository.activateGeneration(other, { ...activationRequest, pk: ownerPk }), PersistenceConflictError);
+    assert.deepEqual(await repository.getControl(other), otherControl);
+    assert.equal(await repository.getGeneration(other, STAGED), undefined);
+    const { input } = calls.filter(call => call.operation === "TransactWriteItems").at(-1);
+    assert.ok(input.TransactItems.every(({ Update }) => Update.Key.pk === otherControl.pk));
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.deepEqual(await repository.getControl(owner), control);
+  assert.deepEqual(await repository.getGeneration(owner, STAGED), { ...staged, readyAt: CLOCK });
+}));
+
+test("an activation retry recovers the exact committed receipt after a lost response", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedLibraryItem(execute, control);
+  let clock = CLOCK;
+  let lost = false;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(clock), execute: async (operation, input) => {
+    const result = await execute(operation, input);
+    if (operation === "TransactWriteItems" && input.TransactItems[1]?.Update?.UpdateExpression === "SET #activation = :activation") {
+      lost = true;
+      throw new Error("response lost after commit");
+    }
+    return result;
+  } });
+  await repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await repository.markGenerationReady(owner, activationRequest);
+  const receipt = { activeGeneration: STAGED, previousGeneration: SOURCE, libraryRevision: 5, activatedAt: CLOCK };
+  assert.deepEqual(await repository.activateGeneration(owner, activationRequest), receipt);
+  assert.ok(lost);
+  assert.ok(calls.at(-1).input.ConsistentRead);
+  clock = EXPIRES;
+  assert.deepEqual(await repository.activateGeneration(owner, activationRequest), receipt);
+  await assert.rejects(repository.activateGeneration(owner, { ...activationRequest,
+    fence: { ...activeOperation, sourceLibraryRevision: 3 } }), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
 }));

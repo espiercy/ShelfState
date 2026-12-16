@@ -110,6 +110,34 @@ function ownedFenceCondition(tableName, pk, fence) {
   };
 }
 
+function liveFenceCondition(tableName, pk, fence, at) {
+  assertLibraryTimestamp(at);
+  const condition = ownedFenceCondition(tableName, pk, fence);
+  return {
+    ...condition,
+    ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`,
+    ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
+    ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":now": at },
+  };
+}
+
+function generationAttemptCondition(tableName, pk, generationId, fence) {
+  if (generationId === fence.sourceGeneration) throw new TypeError("A staged generation needs a distinct ID.");
+  return {
+    TableName: tableName, Key: { pk, sk: libraryGenerationKey(generationId) },
+    ConditionExpression: "#type = :type AND #version = :version AND #generation = :generation"
+      + " AND #operation = :operation AND #attempt = :attempt AND attribute_not_exists(#activation)",
+    ExpressionAttributeNames: {
+      "#type": "itemType", "#version": "contractVersion", "#generation": "generationId", "#operation": "operationId",
+      "#attempt": "attemptId", "#readyAt": "readyAt", "#activation": "activation",
+    },
+    ExpressionAttributeValues: {
+      ":type": LIBRARY_ITEM_TYPES.GENERATION, ":version": LIBRARY_CONTRACT_VERSION, ":generation": generationId,
+      ":operation": fence.operationId, ":attempt": fence.attemptId,
+    },
+  };
+}
+
 function putOrdinaryEntity(tableName, entity, expectedRevision) {
   if (expectedRevision === undefined) return putIfAbsent(tableName, entity);
   return {
@@ -163,9 +191,9 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     return { item, at, decision: inspectIdempotency(request, item, at) };
   }
 
-  async function readAfterWriteFailure(request, error) {
+  async function readAfterWriteFailure(read, error) {
     try {
-      return await readIdempotency(request);
+      return await read();
     } catch {
       throw error;
     }
@@ -189,7 +217,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       }
       return terminal.result;
     } catch (error) {
-      const observed = await readAfterWriteFailure(request, error);
+      const observed = await readAfterWriteFailure(() => readIdempotency(request), error);
       if (observed.decision.outcome === "REPLAY" && observed.item.claimId === claimId && observed.decision.result.kind === kind) {
         return observed.decision.result;
       }
@@ -215,7 +243,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         await execute("PutItem", putIdempotencyClaim(tableName, claim, item));
         return claimed;
       } catch (error) {
-        const observed = await readAfterWriteFailure(request, error);
+        const observed = await readAfterWriteFailure(() => readIdempotency(request), error);
         if (observed.decision.outcome === "IN_PROGRESS" && observed.item.claimId === claim.claimId) return claimed;
         if (error?.name !== "ConditionalCheckFailedException") throw error;
         if (observed.decision.outcome === "START" || observed.decision.outcome === "EXPIRED") {
@@ -392,15 +420,10 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
 
       const clock = now().toISOString();
       const item = createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt: clock });
-      const condition = ownedFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision, operationId, attemptId });
+      const condition = liveFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision, operationId, attemptId }, clock);
       try {
         await transactWrite([
-          { ConditionCheck: {
-            ...condition,
-            ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`,
-            ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
-            ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":now": clock },
-          } },
+          { ConditionCheck: condition },
           { Put: putIfAbsent(tableName, item) },
         ]);
       } catch (error) {
@@ -410,6 +433,66 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         throw error;
       }
       return item;
+    },
+
+    // The trusted worker records readiness after it has finished staging and validated the full generation.
+    async markGenerationReady(principal, { generationId, fence: observedFence }) {
+      const pk = ownerPartition(principal);
+      const fence = parseLibraryOperationFence(observedFence);
+      const at = now().toISOString();
+      const check = liveFenceCondition(tableName, pk, fence, at);
+      const staged = generationAttemptCondition(tableName, pk, generationId, fence);
+      try {
+        await transactWrite([
+          { ConditionCheck: check },
+          { Update: {
+            ...staged,
+            ConditionExpression: staged.ConditionExpression + " AND #createdAt <= :now",
+            UpdateExpression: "SET #readyAt = if_not_exists(#readyAt, :now)",
+            ExpressionAttributeNames: { ...staged.ExpressionAttributeNames, "#createdAt": "createdAt" },
+            ExpressionAttributeValues: { ...staged.ExpressionAttributeValues, ":now": at },
+          } },
+        ]);
+      } catch (error) {
+        if (isTransactionContention(error)) throw new PersistenceConflictError("Staged Library generation could not be marked ready.");
+        throw error;
+      }
+    },
+
+    async activateGeneration(principal, { generationId, fence: observedFence }) {
+      const pk = ownerPartition(principal);
+      const fence = parseLibraryOperationFence(observedFence);
+      const libraryRevision = fence.sourceLibraryRevision + 1;
+      assertLibraryRevision(libraryRevision);
+      const at = now().toISOString();
+      const current = liveFenceCondition(tableName, pk, fence, at);
+      const staged = generationAttemptCondition(tableName, pk, generationId, fence);
+      const activation = { previousGeneration: fence.sourceGeneration, libraryRevision, activatedAt: at };
+      try {
+        await transactWrite([
+          { Update: {
+            ...current,
+            UpdateExpression: "SET #generation = :nextGeneration, #revision = :nextRevision REMOVE #fence",
+            ExpressionAttributeValues: { ...current.ExpressionAttributeValues, ":nextGeneration": generationId, ":nextRevision": libraryRevision },
+          } },
+          { Update: {
+            ...staged,
+            ConditionExpression: staged.ConditionExpression + " AND #readyAt <= :now",
+            UpdateExpression: "SET #activation = :activation",
+            ExpressionAttributeValues: { ...staged.ExpressionAttributeValues, ":now": at, ":activation": activation },
+          } },
+        ]);
+        return Object.freeze({ activeGeneration: generationId, ...activation });
+      } catch (error) {
+        // Reconcile a retry or uncertain commit against the durable receipt from the exact attempt.
+        const recorded = await readAfterWriteFailure(() => getGenerationItem(principal, generationId, staged.Key.sk), error);
+        if (recorded?.operationId === fence.operationId && recorded.attemptId === fence.attemptId
+          && recorded.activation?.previousGeneration === fence.sourceGeneration && recorded.activation.libraryRevision === libraryRevision) {
+          return Object.freeze({ activeGeneration: generationId, ...recorded.activation });
+        }
+        if (isTransactionContention(error)) throw new PersistenceConflictError("Staged Library generation could not be activated.");
+        throw error;
+      }
     },
   });
 }

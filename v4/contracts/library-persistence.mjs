@@ -84,20 +84,26 @@ function assertItem(item, key, itemType) {
   }
 }
 
+export function parseLibraryOperationFence(fence) {
+  libraryOperationKey(fence?.operationId);
+  uuid(fence.attemptId, "library operation attempt ID");
+  validateLibraryGenerationId(fence.sourceGeneration);
+  assertLibraryRevision(fence.sourceLibraryRevision);
+  assertLibraryTimestamp(fence.expiresAt);
+  return Object.freeze({ ...fence });
+}
+
 export function parseLibraryControl(item, pk) {
   assertItem(item, { pk, sk: LIBRARY_CONTROL_KEY }, LIBRARY_ITEM_TYPES.CONTROL);
   uuid(item.activeGeneration, "active library generation");
   assertLibraryRevision(item.libraryRevision);
   if (item.activeOperation === undefined) return Object.freeze({ ...item });
 
-  const fence = item.activeOperation;
-  libraryOperationKey(fence?.operationId);
-  uuid(fence.attemptId, "library operation attempt ID");
-  assertLibraryTimestamp(fence.expiresAt);
+  const fence = parseLibraryOperationFence(item.activeOperation);
   if (fence.sourceGeneration !== item.activeGeneration || fence.sourceLibraryRevision !== item.libraryRevision) {
     throw new TypeError("Library operation fence does not match CONTROL.");
   }
-  return Object.freeze({ ...item, activeOperation: Object.freeze({ ...fence }) });
+  return Object.freeze({ ...item, activeOperation: fence });
 }
 
 export function createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt }) {

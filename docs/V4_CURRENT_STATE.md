@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-15. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-16. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -30,9 +30,26 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Next package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). Implementation awaits authorization. |
+| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [writer-fence lifecycle checkpoint](#wp-018-writer-fence-lifecycle-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-018 writer-fence lifecycle checkpoint
+
+Slice 1 uses conditional `UpdateItem` on the authenticated owner's CONTROL row. Acquisition checks the strongly observed
+generation and library revision and requires an absent or expired fence. Each acquisition issues a fresh server-generated
+attempt ID and a 60-second lease. Renewal requires the matching source, operation, attempt and observed live expiry. It
+sets a deadline 60 seconds from the sampled time and rejects changes that would shorten the lease. Release requires the
+current attempt and can clear its own expired fence before takeover. All three transitions write only `activeOperation`.
+The existing staging transaction checks the same source, operation and live attempt before creating metadata.
+
+Expiry comparisons use server UTC sampled before request dispatch. A renewal or staging request dispatched before expiry
+can commit after the wall-clock deadline if takeover has yet to commit. Once a successor acquires the fence, the attempt
+condition rejects subsequent writes by the superseded holder. TTL does not participate in these decisions.
+
+All 31 local Library persistence, persistence-contract and package-boundary checks passed. Independent review found no
+blocking defects. Ordinary-write fencing, generation activation and mandatory real-DynamoDB race verification remain
+open. Runtime integration also requires scoped `UpdateItem` permission for the CONTROL changes.
 
 ## WP-017 request identity checkpoint
 

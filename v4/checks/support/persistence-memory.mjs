@@ -22,10 +22,38 @@ export function createMemoryPort() {
     throw new Error("Unsupported simulated Library put condition.");
   }
 
+  function matchesLibraryControl(item, values) {
+    return !!item && item.itemType === values[":control"] && item.contractVersion === values[":version"]
+      && item.activeGeneration === values[":generation"] && item.libraryRevision === values[":revision"];
+  }
+
+  function matchesWriterFence(item, values) {
+    const fence = item?.activeOperation;
+    return matchesLibraryControl(item, values) && !!fence
+      && fence.sourceGeneration === values[":generation"] && fence.sourceLibraryRevision === values[":revision"]
+      && fence.operationId === values[":operation"] && fence.attemptId === values[":attempt"];
+  }
+
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
     if (operation === "TransactWriteItems") {
       const [first, second] = input.TransactItems;
+      if (first?.ConditionCheck?.Key.sk === "CONTROL" && second?.Put?.Item?.itemType === "LibraryGeneration") {
+        const { TableName, Key, ExpressionAttributeValues: values } = first.ConditionCheck;
+        const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
+        const put = second.Put;
+        const key = compoundKey(put.TableName, put.Item.pk, put.Item.sk);
+        const allowed = [matchesWriterFence(control, values) && control.activeOperation.expiresAt > values[":now"],
+          libraryPutAllowed(put, items.get(key))];
+        if (allowed.includes(false)) {
+          throw Object.assign(new Error("transaction condition failed"), {
+            name: "TransactionCanceledException",
+            CancellationReasons: allowed.map(matches => ({ Code: matches ? "None" : "ConditionalCheckFailed" })),
+          });
+        }
+        items.set(key, structuredClone(put.Item));
+        return {};
+      }
       if (first?.Put?.Item?.itemType === "Idempotency" && second?.Put?.Item?.itemType === "IdempotencyProof") {
         const puts = [first.Put, second.Put];
         const keys = puts.map(({ TableName, Item }) => compoundKey(TableName, Item.pk, Item.sk));
@@ -107,6 +135,27 @@ export function createMemoryPort() {
     }
     if (operation === "UpdateItem") {
       const values = input.ExpressionAttributeValues;
+      if (input.Key.sk === "CONTROL") {
+        if (input.UpdateExpression === "SET #fence = :fence") {
+          if (!matchesLibraryControl(item, values) || (item.activeOperation !== undefined
+            && !(item.activeOperation?.expiresAt <= values[":now"]))) throw conditionalFailure();
+          item.activeOperation = structuredClone(values[":fence"]);
+          return {};
+        }
+        if (!matchesWriterFence(item, values)) throw conditionalFailure();
+        if (input.UpdateExpression === "SET #fence.#expiry = :nextExpiry") {
+          const expiresAt = item.activeOperation.expiresAt;
+          if (expiresAt <= values[":now"] || expiresAt !== values[":observedExpiry"]
+            || expiresAt > values[":nextExpiry"]) throw conditionalFailure();
+          item.activeOperation.expiresAt = values[":nextExpiry"];
+          return {};
+        }
+        if (input.UpdateExpression === "REMOVE #fence") {
+          delete item.activeOperation;
+          return {};
+        }
+        throw new Error("Unsupported simulated Library CONTROL update.");
+      }
       if (input.UpdateExpression === "SET #version = #version + :one") {
         if (!item || item.itemType !== values[":account"] || item.userId !== values[":user"]
           || item.status !== values[":active"] || item.sessionVersion !== values[":expected"]) throw conditionalFailure();

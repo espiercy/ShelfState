@@ -6,11 +6,13 @@ import {
 import {
   assertLibraryRevision, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
   libraryBookKey, libraryBookshelfKey, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
-  libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem,
+  libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem, parseLibraryOperationFence, validateLibraryGenerationId,
 } from "../../contracts/library-persistence.mjs";
 import { PersistenceConflictError } from "./identity-account-repository.mjs";
 
 const PAGE_SIZE = 100;
+const WRITER_FENCE_LEASE_MS = 60_000;
+const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
 
 function putIfAbsent(tableName, item) {
@@ -66,6 +68,37 @@ function ownerPartition(principal) {
   return libraryPartitionKey(principal.userId);
 }
 
+function controlCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision }) {
+  return {
+    TableName: tableName, Key: { pk, sk: LIBRARY_CONTROL_KEY },
+    ConditionExpression: "#type = :control AND #version = :version AND #generation = :generation AND #revision = :revision",
+    ExpressionAttributeNames: {
+      "#type": "itemType", "#version": "contractVersion", "#generation": "activeGeneration", "#revision": "libraryRevision",
+      "#fence": "activeOperation",
+    },
+    ExpressionAttributeValues: {
+      ":control": LIBRARY_ITEM_TYPES.CONTROL, ":version": LIBRARY_CONTRACT_VERSION, ":generation": sourceGeneration,
+      ":revision": sourceLibraryRevision,
+    },
+  };
+}
+
+function ownedFenceCondition(tableName, pk, fence) {
+  const control = controlCondition(tableName, pk, fence);
+  return {
+    ...control,
+    ConditionExpression: control.ConditionExpression + " AND #fence.#source = :generation AND #fence.#sourceRevision = :revision"
+      + " AND #fence.#operation = :operation AND #fence.#attempt = :attempt",
+    ExpressionAttributeNames: {
+      ...control.ExpressionAttributeNames, "#source": "sourceGeneration", "#sourceRevision": "sourceLibraryRevision",
+      "#operation": "operationId", "#attempt": "attemptId",
+    },
+    ExpressionAttributeValues: {
+      ...control.ExpressionAttributeValues, ":operation": fence.operationId, ":attempt": fence.attemptId,
+    },
+  };
+}
+
 export function createLibraryRepository({ execute, tableName, now = () => new Date() }) {
   if (typeof execute !== "function" || typeof tableName !== "string" || !/^[A-Za-z0-9_.-]{3,255}$/.test(tableName)) {
     throw new TypeError("Library persistence requires an explicit table name and execute operation port.");
@@ -83,6 +116,17 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     const pk = ownerPartition(principal);
     const item = await getStrong(pk, sk);
     return item === undefined ? undefined : parseLibraryGenerationItem(item, pk, generationId);
+  }
+
+  async function updateWriterFence(input) {
+    try {
+      await execute("UpdateItem", input);
+    } catch (error) {
+      if (error?.name === "ConditionalCheckFailedException") {
+        throw new PersistenceConflictError("Library writer fence could not be changed.");
+      }
+      throw error;
+    }
   }
 
   async function readIdempotency(request) {
@@ -183,6 +227,55 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       return item === undefined ? undefined : parseLibraryControl(item, pk);
     },
 
+    async acquireWriterFence(principal, { sourceGeneration, sourceLibraryRevision, operationId }) {
+      const pk = ownerPartition(principal);
+      const clock = now();
+      const fence = parseLibraryOperationFence({
+        operationId, attemptId: randomUUID(), sourceGeneration, sourceLibraryRevision,
+        expiresAt: new Date(clock.getTime() + WRITER_FENCE_LEASE_MS).toISOString(),
+      });
+      const control = controlCondition(tableName, pk, fence);
+      await updateWriterFence({
+        ...control,
+        ConditionExpression: control.ConditionExpression + " AND (attribute_not_exists(#fence) OR #fence.#expiry <= :now)",
+        UpdateExpression: "SET #fence = :fence",
+        ExpressionAttributeNames: { ...control.ExpressionAttributeNames, "#expiry": "expiresAt" },
+        ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":now": clock.toISOString(), ":fence": fence },
+      });
+      return fence;
+    },
+
+    async renewWriterFence(principal, observedFence) {
+      const pk = ownerPartition(principal);
+      const fence = parseLibraryOperationFence(observedFence);
+      const clock = now();
+      const renewed = parseLibraryOperationFence({ ...fence,
+        expiresAt: new Date(clock.getTime() + WRITER_FENCE_LEASE_MS).toISOString(),
+      });
+      const condition = ownedFenceCondition(tableName, pk, fence);
+      await updateWriterFence({
+        ...condition,
+        ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`
+          + " AND #fence.#expiry = :observedExpiry AND #fence.#expiry <= :nextExpiry",
+        UpdateExpression: "SET #fence.#expiry = :nextExpiry",
+        ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
+        ExpressionAttributeValues: {
+          ...condition.ExpressionAttributeValues,
+          ":now": clock.toISOString(), ":observedExpiry": fence.expiresAt, ":nextExpiry": renewed.expiresAt,
+        },
+      });
+      return renewed;
+    },
+
+    async releaseWriterFence(principal, observedFence) {
+      const pk = ownerPartition(principal);
+      const condition = ownedFenceCondition(tableName, pk, parseLibraryOperationFence(observedFence));
+      await updateWriterFence({
+        ...condition,
+        UpdateExpression: "REMOVE #fence",
+      });
+    },
+
     getGeneration(principal, generationId) {
       return getGenerationItem(principal, generationId, libraryGenerationKey(generationId));
     },
@@ -222,29 +315,21 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     async stageGeneration(principal, { generationId, sourceGeneration, sourceLibraryRevision, operationId, attemptId }) {
       const pk = ownerPartition(principal);
       assertLibraryRevision(sourceLibraryRevision);
-      libraryGenerationKey(sourceGeneration);
+      validateLibraryGenerationId(sourceGeneration);
       if (sourceGeneration === generationId) throw new TypeError("A staged generation needs a distinct ID.");
 
       const clock = now().toISOString();
       const item = createStagedGeneration({ pk, generationId, operationId, attemptId, createdAt: clock });
+      const condition = ownedFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision, operationId, attemptId });
       try {
         await execute("TransactWriteItems", {
           ClientRequestToken: randomUUID(),
           TransactItems: [
             { ConditionCheck: {
-              TableName: tableName, Key: { pk, sk: LIBRARY_CONTROL_KEY },
-              ConditionExpression: "#type = :control AND #version = :version AND #generation = :generation AND #revision = :revision"
-                + " AND #fence.#source = :generation AND #fence.#sourceRevision = :revision"
-                + " AND #fence.#operation = :operation AND #fence.#attempt = :attempt AND #fence.#expiry > :now",
-              ExpressionAttributeNames: {
-                "#type": "itemType", "#version": "contractVersion", "#generation": "activeGeneration", "#revision": "libraryRevision",
-                "#fence": "activeOperation", "#source": "sourceGeneration", "#sourceRevision": "sourceLibraryRevision",
-                "#operation": "operationId", "#attempt": "attemptId", "#expiry": "expiresAt",
-              },
-              ExpressionAttributeValues: {
-                ":control": LIBRARY_ITEM_TYPES.CONTROL, ":version": LIBRARY_CONTRACT_VERSION, ":generation": sourceGeneration,
-                ":revision": sourceLibraryRevision, ":operation": operationId, ":attempt": attemptId, ":now": clock,
-              },
+              ...condition,
+              ConditionExpression: condition.ConditionExpression + ` AND ${LIVE_FENCE_CONDITION}`,
+              ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#expiry": "expiresAt" },
+              ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":now": clock },
             } },
             { Put: {
               TableName: tableName, Item: item, ConditionExpression: "attribute_not_exists(#pk)",

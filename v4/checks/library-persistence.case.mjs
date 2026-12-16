@@ -32,6 +32,8 @@ const shelf = { pk: ownerPk, sk: libraryBookshelfKey(SOURCE, SHELF), contractVer
 const control = { pk: ownerPk, sk: "CONTROL", contractVersion: 1, itemType: "LibraryControl",
   activeGeneration: SOURCE, libraryRevision: 4,
   activeOperation: { operationId: OPERATION, attemptId: ATTEMPT, sourceGeneration: SOURCE, sourceLibraryRevision: 4, expiresAt: EXPIRES } };
+const { activeOperation, ...unfencedControl } = control;
+const source = { sourceGeneration: SOURCE, sourceLibraryRevision: 4, operationId: OPERATION };
 
 async function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", sessionVersion = 0, at = CLOCK } = {}) {
   const { execute } = createMemoryPort();
@@ -50,6 +52,12 @@ async function collectPages(pages) {
   const collected = [];
   for await (const page of pages) collected.push(page);
   return collected;
+}
+
+async function seedControl(execute, item = unfencedControl) {
+  await execute("PutItem", {
+    TableName: TABLE, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" },
+  });
 }
 
 test("library key contracts preserve legacy UUID text and separate every item family", () => {
@@ -161,6 +169,115 @@ test("foreign records, foreign cursors, and repeated cursors fail closed", () =>
     LastEvaluatedKey: { pk: ownerPk, sk: book.sk },
   }) });
   await assert.rejects(collectPages(repeatedCursor.readGenerationPages(owner, SOURCE)), /continuation key/);
+}));
+
+test("two writer-fence acquisitions against the same CONTROL snapshot have one winner", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedControl(execute);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const observed = await repository.getControl(owner);
+  const contenders = { operationId: OPERATION, sourceGeneration: observed.activeGeneration, sourceLibraryRevision: observed.libraryRevision };
+  const [winner, rejected] = await Promise.allSettled([
+    repository.acquireWriterFence(owner, { ...contenders, attemptId: ATTEMPT, expiresAt: EXPIRES, pk: libraryPartitionKey(OTHER) }),
+    repository.acquireWriterFence(owner, contenders),
+  ]);
+  assert.equal(winner.status, "fulfilled");
+  const fence = winner.value;
+  assert.notEqual(fence.attemptId, ATTEMPT);
+  assert.equal(fence.expiresAt, "2026-12-13T18:02:00.000Z");
+  assert.equal(rejected.status, "rejected");
+  assert.ok(rejected.reason instanceof PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), { ...observed, activeOperation: fence });
+
+  const updates = calls.filter(call => call.operation === "UpdateItem");
+  assert.equal(updates.length, 2);
+  for (const { input } of updates) {
+    assert.deepEqual(input.Key, { pk: ownerPk, sk: "CONTROL" });
+    assert.equal(input.UpdateExpression, "SET #fence = :fence");
+    assert.equal(input.ConditionExpression, "#type = :control AND #version = :version AND #generation = :generation"
+      + " AND #revision = :revision AND (attribute_not_exists(#fence) OR #fence.#expiry <= :now)");
+  }
+  assert.notEqual(updates[0].input.ExpressionAttributeValues[":fence"].attemptId,
+    updates[1].input.ExpressionAttributeValues[":fence"].attemptId);
+}));
+
+test("writer-fence acquisition conflicts on a changed generation, changed revision, or missing CONTROL", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await assert.rejects(repository.acquireWriterFence(owner, source), PersistenceConflictError);
+  assert.equal(await repository.getControl(owner), undefined);
+  await seedControl(execute, { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
+  await assert.rejects(repository.acquireWriterFence(owner, { ...source, sourceLibraryRevision: 5 }), PersistenceConflictError);
+  await assert.rejects(repository.acquireWriterFence(owner, { ...source, sourceGeneration: STAGED }), PersistenceConflictError);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
+}));
+
+test("renewal extends the current fence once for the observed expiry and release clears only the fence", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedControl(execute);
+  let clock = CLOCK;
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
+  const fence = await repository.acquireWriterFence(owner, source);
+  clock = "2026-12-13T18:01:30.000Z";
+  const renewed = await repository.renewWriterFence(owner, fence);
+  assert.deepEqual(renewed, { ...fence, expiresAt: "2026-12-13T18:02:30.000Z" });
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeOperation: renewed });
+  await assert.rejects(repository.renewWriterFence(owner, fence), PersistenceConflictError);
+  clock = CLOCK;
+  await assert.rejects(repository.renewWriterFence(owner, renewed), PersistenceConflictError);
+  await repository.releaseWriterFence(owner, fence);
+  assert.deepEqual(await repository.getControl(owner), unfencedControl);
+
+  const [, renewal, ...remainingUpdates] = calls.filter(call => call.operation === "UpdateItem").map(call => call.input);
+  const release = remainingUpdates.at(-1);
+  const ownsFence = "#type = :control AND #version = :version AND #generation = :generation AND #revision = :revision"
+    + " AND #fence.#source = :generation AND #fence.#sourceRevision = :revision"
+    + " AND #fence.#operation = :operation AND #fence.#attempt = :attempt";
+  assert.equal(renewal.ConditionExpression, ownsFence
+    + " AND #fence.#expiry > :now AND #fence.#expiry = :observedExpiry AND #fence.#expiry <= :nextExpiry");
+  assert.equal(renewal.UpdateExpression, "SET #fence.#expiry = :nextExpiry");
+  assert.equal(release.ConditionExpression, ownsFence);
+  assert.equal(release.UpdateExpression, "REMOVE #fence");
+}));
+
+test("an expired fence can be taken over and its superseded attempt can no longer renew, release, or stage", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedControl(execute, control);
+  let clock = "2026-12-13T18:59:59.999Z";
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(clock) });
+  await assert.rejects(repository.acquireWriterFence(owner, source), PersistenceConflictError);
+  clock = EXPIRES;
+  await assert.rejects(repository.renewWriterFence(owner, activeOperation), PersistenceConflictError);
+  await assert.rejects(repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED }), PersistenceConflictError);
+  const successor = await repository.acquireWriterFence(owner, source);
+  assert.notEqual(successor.attemptId, activeOperation.attemptId);
+  await assert.rejects(repository.renewWriterFence(owner, activeOperation), PersistenceConflictError);
+  await assert.rejects(repository.releaseWriterFence(owner, activeOperation), PersistenceConflictError);
+  await assert.rejects(repository.stageGeneration(owner, { ...activeOperation, generationId: STAGED }), PersistenceConflictError);
+  assert.equal(await repository.getGeneration(owner, STAGED), undefined);
+  const staged = await repository.stageGeneration(owner, { ...successor, generationId: STAGED });
+  assert.deepEqual(await repository.getGeneration(owner, STAGED), staged);
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeOperation: successor });
+}));
+
+test("another owner cannot renew, release, or stage under a foreign writer fence", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  const otherControl = { ...unfencedControl, pk: libraryPartitionKey(OTHER) };
+  await seedControl(execute);
+  await seedControl(execute, otherControl);
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const fence = await repository.acquireWriterFence(owner, source);
+  await assert.rejects(repository.releaseWriterFence({ ...owner }, fence), /server principal/);
+  await withPrincipal(async other => {
+    const otherFence = await repository.acquireWriterFence(other, { ...source, pk: ownerPk });
+    await assert.rejects(repository.renewWriterFence(other, fence), PersistenceConflictError);
+    await assert.rejects(repository.releaseWriterFence(other, fence), PersistenceConflictError);
+    await assert.rejects(repository.stageGeneration(other, { ...fence, generationId: STAGED }), PersistenceConflictError);
+    assert.deepEqual(await repository.getControl(other), { ...otherControl, activeOperation: otherFence });
+    assert.equal(await repository.getGeneration(other, STAGED), undefined);
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeOperation: fence });
+  assert.equal(await repository.getGeneration(owner, STAGED), undefined);
 }));
 
 test("staging atomically checks the owner's live CONTROL fence and conditionally creates one metadata row", () => withPrincipal(async owner => {

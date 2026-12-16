@@ -23,13 +23,14 @@ Detailed package rules remain in
 | WP-014 | **Complete and accepted by the owner.** See the [Library persistence acceptance record](#wp-014-final-human-acceptance). |
 | WP-015 | **Complete and accepted by the owner.** See the [Library domain checkpoint](#wp-015-library-domain-checkpoint). |
 | WP-016 | **Complete and accepted by the owner.** See the [consolidated OpenAPI checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
+| WP-017 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-017-final-human-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-017 — Idempotency protocol](V4_IMPLEMENTATION_PLAN.md#wp-017--idempotency-protocol). See the [request identity](#wp-017-request-identity-checkpoint) and [conditional settlement](#wp-017-conditional-settlement-checkpoint) checkpoints. |
+| Next package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). Implementation awaits authorization. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -76,10 +77,27 @@ unapplied. In-memory checks cover first and replacement claim races, lost respon
 All 36 focused and persistence checks and 49 OAuth regression checks passed. Independent review found no blocking
 defects. These tests exercise the application and the in-memory port.
 
-Real DynamoDB concurrency, rollback and lost-response verification remain pending separate authorization.
-The existing unattached Library runtime policy grants staging writes. One bounded development proof requires an approved
-identity with effective exact-scope reads, conditional puts, transactional puts and conditional cleanup of synthetic keys.
-API integration will document the in-progress reply.
+## WP-017 final human acceptance
+
+The owner accepted `0ed3e83` after the bounded real-DynamoDB exercise against the development Library table.
+Two conditional `PutItem` requests had distinct DynamoDB request IDs and were both outstanding for 50.2 ms.
+One acquired the claim and the other returned `ConditionalCheckFailedException`. This establishes a single winner
+under overlapping requests. DynamoDB reported no `TransactionConflict`.
+
+One transaction committed the synthetic proof row and completed claim together. After a simulated lost response,
+a strongly consistent read recovered the original result. A matching replay issued no mutation, and different input
+returned `IDEMPOTENCY_CONFLICT`. The superseded claim's settlement returned cancellation reasons
+`[ConditionalCheckFailed, None]`. Its proof row stayed absent and the replacement claim stayed pending.
+The second synthetic owner could neither replay nor settle the first owner's claim. Conditional cleanup deleted
+three synthetic rows, and strongly consistent reads verified all four journaled keys absent.
+
+Private evidence is in
+`%LOCALAPPDATA%\ShelfState\wp017\idempotency-5d3a7c12-8bef-419b-94cc-b2390bec9d92\operation.ndjson`,
+SHA-256 `02b5d2d308a41b7fc6edebf6cf24901f46871025e76c304c2a2d477cecb18866`.
+
+The exercise used the approved maintenance identity. Application integration still needs to verify effective
+permissions under the deployed Library runtime role when its policy is attached. It also needs to define and
+verify the HTTP in-progress response and retry guidance when handlers adopt the protocol.
 
 ## WP-016 core Library contract checkpoint
 

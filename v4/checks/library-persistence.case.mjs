@@ -91,6 +91,184 @@ test("library codecs verify record scope, revision, timestamps, and the CONTROL 
   assert.throws(() => parseLibraryGenerationItem({ ...shelf, bookIds: [] }, ownerPk, SOURCE), /reverse book membership/);
 });
 
+test("initialization atomically creates one CONTROL, generation metadata row, and default shelf", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const initialized = await repository.initializeLibrary(owner);
+  const [read, write] = calls;
+  assert.equal(calls.length, 2);
+  assert.deepEqual(read, { operation: "GetItem", input: { TableName: TABLE, ConsistentRead: true, Key: { pk: ownerPk, sk: "CONTROL" } } });
+  assert.equal(write.operation, "TransactWriteItems");
+  assert.equal(write.input.TransactItems.length, 3);
+  const [controlRow, generation, defaultShelf] = write.input.TransactItems.map(({ Put }) => {
+    assert.equal(Put.TableName, TABLE);
+    assert.equal(Put.ConditionExpression, "attribute_not_exists(#pk)");
+    assert.equal(Put.ExpressionAttributeNames["#pk"], "pk");
+    assert.equal(Put.Item.pk, ownerPk);
+    return Put.Item;
+  });
+  const generationId = initialized.activeGeneration;
+  assert.deepEqual(controlRow, { pk: ownerPk, sk: "CONTROL", itemType: "LibraryControl", contractVersion: 1,
+    activeGeneration: generationId, libraryRevision: 0 });
+  assert.deepEqual(await repository.getControl(owner), initialized);
+  assert.deepEqual(await repository.getGeneration(owner, generationId), generation);
+  assert.equal(generation.createdAt, CLOCK);
+  assert.deepEqual(await repository.getBookshelf(owner, generationId, defaultShelf.id), defaultShelf);
+  assert.deepEqual(defaultShelf, { pk: ownerPk, sk: libraryBookshelfKey(generationId, defaultShelf.id), itemType: "Bookshelf",
+    contractVersion: 1, generationId, id: defaultShelf.id, name: "My Library", isDefault: true, entityRevision: 0,
+    createdAt: CLOCK, updatedAt: CLOCK });
+  assert.equal(items.size, 3);
+}));
+
+test("concurrent initialization converges on the winner and repeated requests only read CONTROL", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const [first, second] = await Promise.all([repository.initializeLibrary(owner), repository.initializeLibrary(owner)]);
+  const writeCalls = calls.filter(call => call.operation === "TransactWriteItems");
+  assert.equal(writeCalls.length, 2);
+  assert.notEqual(writeCalls[0].input.TransactItems[0].Put.Item.activeGeneration,
+    writeCalls[1].input.TransactItems[0].Put.Item.activeGeneration);
+  assert.deepEqual(first, second);
+  assert.equal(items.size, 3);
+  const persisted = structuredClone(items);
+  const earlierCalls = calls.length;
+  assert.deepEqual(await repository.initializeLibrary(owner), first);
+  assert.deepEqual(calls.slice(earlierCalls), [{ operation: "GetItem", input: {
+    TableName: TABLE, ConsistentRead: true, Key: { pk: ownerPk, sk: "CONTROL" },
+  } }]);
+  assert.deepEqual(items, persisted);
+}));
+
+test("an already initialized library keeps its revision, fence, and entities", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  for (const entity of [control, book, shelf]) await seedLibraryItem(execute, entity);
+  const before = structuredClone(items);
+  const repository = createLibraryRepository({ tableName: TABLE, execute });
+  assert.deepEqual(await repository.initializeLibrary(owner), control);
+  assert.deepEqual(items, before);
+  assert.equal(calls.at(-1).operation, "GetItem");
+  assert.equal(calls.length, 4);
+}));
+
+test("initialization reads back a confirmed contention winner that was still in flight", () => withPrincipal(async owner => {
+  const { execute, items } = createMemoryPort();
+  const otherRequest = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const contention = Object.assign(new Error("CONTROL in flight"), { name: "TransactionCanceledException",
+    CancellationReasons: ["TransactionConflict", "None", "None"].map(Code => ({ Code })) });
+  let submitted = false;
+  let readbacks = 0;
+  let winner;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: async (operation, input) => {
+    if (operation === "TransactWriteItems") {
+      assert.equal(submitted, false);
+      submitted = true;
+      throw contention;
+    }
+    assert.equal(input.ConsistentRead, true);
+    if (submitted && ++readbacks === 2) winner = await otherRequest.initializeLibrary(owner);
+    return execute(operation, input);
+  } });
+  assert.deepEqual(await repository.initializeLibrary(owner), winner);
+  assert.equal(readbacks, 2);
+  assert.equal(items.size, 3);
+}));
+
+test("initialization recovers a committed result after losing the transaction response", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const lost = Object.assign(new Error("response lost"), { name: "TimeoutError" });
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: async (operation, input) => {
+    const response = await execute(operation, input);
+    if (operation === "TransactWriteItems") throw lost;
+    return response;
+  } });
+  const result = await repository.initializeLibrary(owner);
+  assert.deepEqual(result, calls[1].input.TransactItems[0].Put.Item);
+  assert.deepEqual(calls.map(call => call.operation), ["GetItem", "TransactWriteItems", "GetItem"]);
+  assert.ok(calls.filter(call => call.operation === "GetItem").every(call => call.input.ConsistentRead));
+  assert.equal(items.size, 3);
+}));
+
+test("initialization stops after two strong readbacks when a timed-out write is still unconfirmed", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const lost = Object.assign(new Error("response lost"), { name: "TimeoutError" });
+  let writes = 0;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: (operation, input) => {
+    if (operation === "TransactWriteItems") {
+      writes++;
+      throw lost;
+    }
+    return execute(operation, input);
+  } });
+  await assert.rejects(repository.initializeLibrary(owner), error => error === lost);
+  assert.equal(writes, 1);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.operation === "GetItem" && call.input.ConsistentRead));
+  assert.equal(items.size, 0);
+}));
+
+test("a colliding default shelf rolls back CONTROL and generation metadata", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  let present;
+  const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: async (operation, input) => {
+    if (operation === "TransactWriteItems") {
+      present = { ...input.TransactItems[2].Put.Item, name: "Preexisting shelf" };
+      await seedLibraryItem(execute, present);
+    }
+    return execute(operation, input);
+  } });
+  await assert.rejects(repository.initializeLibrary(owner), error => error.name === "TransactionCanceledException"
+    && error.CancellationReasons.map(reason => reason.Code).join(",") === "None,None,ConditionalCheckFailed");
+  assert.equal(calls.length, 3);
+  assert.deepEqual([...items.values()], [present]);
+  assert.equal(await repository.getControl(owner), undefined);
+  assert.equal(await repository.getGeneration(owner, present.generationId), undefined);
+}));
+
+test("a concurrent initialized library cannot mask unrelated transaction failures", () => withPrincipal(async owner => {
+  const errors = [
+    Object.assign(new Error("access denied"), { name: "AccessDeniedException" }),
+    Object.assign(new Error("bad metadata"), { name: "TransactionCanceledException",
+      CancellationReasons: ["ConditionalCheckFailed", "ValidationError", "None"].map(Code => ({ Code })) }),
+    Object.assign(new Error("timeout without this commit"), { name: "TimeoutError" }),
+  ];
+  for (const failure of errors) {
+    const { execute } = createMemoryPort();
+    const otherRequest = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+    let reads = 0;
+    let winner;
+    const repository = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute: async (operation, input) => {
+      if (operation === "TransactWriteItems") {
+        winner = await otherRequest.initializeLibrary(owner);
+        assert.notEqual(winner.activeGeneration, input.TransactItems[0].Put.Item.activeGeneration);
+        throw failure;
+      }
+      reads++;
+      return execute(operation, input);
+    } });
+    await assert.rejects(repository.initializeLibrary(owner), error => error === failure);
+    assert.equal(reads, failure.name === "TimeoutError" ? 2 : 1);
+    assert.deepEqual(await otherRequest.getControl(owner), winner);
+  }
+}));
+
+test("initialization derives separate namespaces from genuine principals, including ADMIN", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const repository = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const first = await repository.initializeLibrary(owner);
+  await withPrincipal(async other => {
+    assert.equal(await repository.getControl(other), undefined);
+    const second = await repository.initializeLibrary(other);
+    assert.notEqual(second.activeGeneration, first.activeGeneration);
+    assert.equal(second.pk, libraryPartitionKey(OTHER));
+    assert.equal([...items.values()].filter(item => item.pk === second.pk).length, 3);
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.deepEqual(await repository.getControl(owner), first);
+  assert.equal([...items.values()].filter(item => item.pk === ownerPk).length, 3);
+  const before = calls.length;
+  await assert.rejects(repository.initializeLibrary({ ...owner }), /server principal/);
+  assert.equal(calls.length, before);
+}));
+
 test("strong exact reads use only the authenticated owner's partition, including for ADMIN", () => withPrincipal(async owner => {
   const calls = [];
   const repository = createLibraryRepository({ tableName: TABLE, execute: async (operation, input) => {

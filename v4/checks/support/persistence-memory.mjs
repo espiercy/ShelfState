@@ -117,8 +117,9 @@ export function createMemoryPort() {
         items.set(key, structuredClone(put.Item));
         return {};
       }
-      if (first?.Put?.Item?.itemType === "Idempotency" && second?.Put?.Item?.itemType === "IdempotencyProof") {
-        const puts = [first.Put, second.Put];
+      if (first?.Put?.Item?.itemType === "LibraryControl"
+        || (first?.Put?.Item?.itemType === "Idempotency" && second?.Put?.Item?.itemType === "IdempotencyProof")) {
+        const puts = input.TransactItems.map(({ Put }) => Put);
         const keys = puts.map(({ TableName, Item }) => compoundKey(TableName, Item.pk, Item.sk));
         const allowed = puts.map((put, index) => libraryPutAllowed(put, items.get(keys[index])));
         checkTransaction(allowed);

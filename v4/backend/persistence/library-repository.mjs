@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isAuthenticatedPrincipal } from "../auth/application-session.mjs";
 import {
   createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
+import { createDefaultBookshelf } from "../domain/library.mjs";
 import {
   assertLibraryRevision, assertLibraryTimestamp, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
   libraryBookKey, libraryBookshelfKey, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
@@ -11,6 +13,7 @@ import {
 import { PersistenceConflictError } from "./identity-account-repository.mjs";
 
 const PAGE_SIZE = 100;
+const INITIALIZATION_READBACK_DELAY_MS = 50;
 const WRITER_FENCE_LEASE_MS = 60_000;
 const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
@@ -62,6 +65,21 @@ function putIdempotencySettlement(tableName, terminal) {
 function isTransactionContention(error) {
   return error?.name === "TransactionCanceledException" && (!error.CancellationReasons?.length
     || error.CancellationReasons.every(({ Code }) => ["None", "ConditionalCheckFailed", "TransactionConflict"].includes(Code)));
+}
+
+function initializationControlConflict(error) {
+  const reasons = error?.CancellationReasons;
+  if (error?.name !== "TransactionCanceledException" || reasons?.length !== 3) return undefined;
+  const [control, metadata, shelf] = reasons;
+  if (metadata?.Code !== "None" || shelf?.Code !== "None") return undefined;
+  if (control?.Code === "ConditionalCheckFailed" || control?.Code === "TransactionConflict") return control.Code;
+  return undefined;
+}
+
+function initializationOutcomeUnknown(error) {
+  const status = error?.$metadata?.httpStatusCode;
+  return (status >= 500 && status < 600)
+    || ["TimeoutError", "RequestTimeout", "RequestTimeoutException", "AbortError", "InternalServerError"].includes(error?.name);
 }
 
 function ownerPartition(principal) {
@@ -161,6 +179,11 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       throw new TypeError("Library lookup returned a different key.");
     }
     return item;
+  }
+
+  async function readControl(pk) {
+    const item = await getStrong(pk, LIBRARY_CONTROL_KEY);
+    return item === undefined ? undefined : parseLibraryControl(item, pk);
   }
 
   async function getGenerationItem(principal, generationId, sk) {
@@ -323,10 +346,46 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       return result;
     },
 
-    async getControl(principal) {
+    async initializeLibrary(principal) {
       const pk = ownerPartition(principal);
-      const item = await getStrong(pk, LIBRARY_CONTROL_KEY);
-      return item === undefined ? undefined : parseLibraryControl(item, pk);
+      const existing = await readControl(pk);
+      if (existing !== undefined) return existing;
+
+      const createdAt = now().toISOString();
+      const generationId = randomUUID();
+      const control = parseLibraryControl({
+        pk, sk: LIBRARY_CONTROL_KEY, itemType: LIBRARY_ITEM_TYPES.CONTROL, contractVersion: LIBRARY_CONTRACT_VERSION,
+        activeGeneration: generationId, libraryRevision: 0,
+      }, pk);
+      const generation = createStagedGeneration({ pk, generationId, operationId: randomUUID(), attemptId: randomUUID(), createdAt });
+      const bookshelf = createDefaultBookshelf(createdAt);
+      const shelf = {
+        ...bookshelf, pk, sk: libraryBookshelfKey(generationId, bookshelf.id), generationId,
+        itemType: LIBRARY_ITEM_TYPES.BOOKSHELF, contractVersion: LIBRARY_CONTRACT_VERSION,
+      };
+
+      try {
+        await transactWrite([control, generation, shelf].map(item => ({ Put: putIfAbsent(tableName, item) })));
+        return control;
+      } catch (error) {
+        const conflict = initializationControlConflict(error);
+        const uncertain = initializationOutcomeUnknown(error);
+        if (!conflict && !uncertain) throw error;
+
+        const confirm = () => readControl(pk);
+        let persisted = await readAfterWriteFailure(confirm, error);
+        if (persisted === undefined && (conflict === "TransactionConflict" || uncertain)) {
+          await delay(INITIALIZATION_READBACK_DELAY_MS);
+          persisted = await readAfterWriteFailure(confirm, error);
+        }
+        // An uncertain response needs proof of this transaction's generation.
+        if (persisted !== undefined && (conflict || persisted.activeGeneration === generationId)) return persisted;
+        throw error;
+      }
+    },
+
+    async getControl(principal) {
+      return readControl(ownerPartition(principal));
     },
 
     async acquireWriterFence(principal, { sourceGeneration, sourceLibraryRevision, operationId }) {

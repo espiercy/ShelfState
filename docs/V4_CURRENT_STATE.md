@@ -31,9 +31,26 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Next package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). Implementation awaits authorization. |
+| Active package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). See the [atomic library initialization checkpoint](#wp-019-atomic-library-initialization-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-019 atomic library initialization checkpoint
+
+`initializeLibrary` starts with a strong read of the authenticated owner's CONTROL row and returns an existing library
+directly. First initialization uses three conditional puts in one transaction to create CONTROL at library revision zero,
+the first generation's metadata, and the server-created default bookshelf. The acknowledged transaction or a valid
+strong readback confirms success for the bodyless PUT contract, which returns HTTP 204 when the handler is integrated.
+
+A cancellation solely on CONTROL can converge on the persisted winner. An uncertain write response requires confirmation
+of the generation issued by that attempt. A missing row after an in-flight conflict or uncertain response gets one further
+strong read after 50 ms. Unconfirmed outcomes and unrelated persistence errors propagate to the caller.
+
+All 68 focused local checks passed, including nine initializer checks and three OpenAPI regressions. The initializer
+checks cover first creation, contention, existing-state preservation, lost responses, bounded readback, rollback, and
+owner isolation. Independent review found no blocking defects. Development DynamoDB race verification and effective
+runtime permissions for the transactional initialization puts remain open. Coherent pagination and cursor binding
+follow in later WP-019 work.
 
 ## WP-018 writer-fence lifecycle checkpoint
 

@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
 import { identifyIdempotentRequest } from "../backend/domain/idempotency.mjs";
-import { createLibraryRepository } from "../backend/persistence/library-repository.mjs";
+import { createLibraryRepository, LibraryReadError } from "../backend/persistence/library-repository.mjs";
 import { createIdentityAccountRepository, PersistenceConflictError } from "../backend/persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
 import { createAccount, createSession, generateOpaqueIdentifier } from "../contracts/identity-session.mjs";
 import {
-  libraryBookKey, libraryBookshelfKey, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyKey,
+  createStagedGeneration, libraryBookKey, libraryBookPrefix, libraryBookshelfKey, libraryBookshelfPrefix,
+  libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyKey,
   libraryOperationKey, libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem,
 } from "../contracts/library-persistence.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
@@ -37,6 +38,10 @@ const { activeOperation, ...unfencedControl } = control;
 const source = { sourceGeneration: SOURCE, sourceLibraryRevision: 4, operationId: OPERATION };
 const bookWrite = { ...source, expectedEntityRevision: book.entityRevision, item: { ...book, entityRevision: 3 } };
 const activationRequest = { generationId: STAGED, fence: activeOperation };
+const cursorKey = Buffer.alloc(32, 49);
+const readableBook = { ...book, title: "Source book", author: "Example", pages: 80, progress: 1, status: "currently-reading" };
+const defaultShelf = { ...shelf, name: "My Library", isDefault: true };
+const sourceMetadata = createStagedGeneration({ pk: ownerPk, generationId: SOURCE, operationId: OPERATION, attemptId: ATTEMPT, createdAt: MADE });
 
 async function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", sessionVersion = 0, at = CLOCK } = {}) {
   const { execute } = createMemoryPort();
@@ -62,6 +67,12 @@ async function seedLibraryItem(execute, item = unfencedControl) {
     TableName: TABLE, Item: item, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" },
   });
 }
+
+async function seedReadableLibrary(execute, state = unfencedControl) {
+  for (const item of [state, readableBook, defaultShelf, sourceMetadata]) await seedLibraryItem(execute, item);
+}
+
+const readFailure = code => error => error instanceof LibraryReadError && error.code === code;
 
 test("library key contracts preserve legacy UUID text and separate every item family", () => {
   assert.equal(ownerPk, `USER#${OWNER}`);
@@ -350,6 +361,152 @@ test("foreign records, foreign cursors, and repeated cursors fail closed", () =>
     LastEvaluatedKey: { pk: ownerPk, sk: book.sk },
   }) });
   await assert.rejects(collectPages(repeatedCursor.readGenerationPages(owner, SOURCE)), /continuation key/);
+}));
+
+test("coherent pages match a whole snapshot and expose only active-generation resources", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  await seedLibraryItem(execute, { ...readableBook, sk: libraryBookKey(STAGED, BOOK), generationId: STAGED, title: "Inactive book" });
+  await seedLibraryItem(execute, { ...readableBook, pk: libraryPartitionKey(OTHER), title: "Foreign book" });
+  const repository = createLibraryRepository({ tableName: TABLE, execute, cursorKey });
+  const first = await repository.readLibraryPage(owner, { limit: 1 });
+  const second = await repository.readLibraryPage(owner, { limit: 1, cursor: first.nextCursor });
+  const third = await repository.readLibraryPage(owner, { limit: 1, cursor: second.nextCursor });
+  const expected = { generationId: SOURCE, libraryRevision: 4 };
+  assert.deepEqual([first.library, second.library, third.library], [expected, expected, expected]);
+  assert.match(first.nextCursor, /^[A-Za-z0-9._~-]+$/);
+  assert.deepEqual(second.items, []);
+  assert.ok(!Object.hasOwn(third, "nextCursor"));
+  const items = [...first.items, ...third.items];
+  assert.deepEqual(items.map(item => item.kind), ["book", "bookshelf"]);
+  assert.equal(items[0].resource.title, "Source book");
+  assert.ok(items.every(({ resource }) => !["pk", "sk", "generationId", "contractVersion", "itemType"].some(key => Object.hasOwn(resource, key))));
+  assert.deepEqual(await repository.readLibrarySnapshot(owner), { library: expected, items });
+  assert.deepEqual((await repository.readLibraryPage(owner, { collection: "books" })).items, [items[0].resource]);
+  assert.deepEqual((await repository.readLibraryPage(owner, { collection: "bookshelves" })).items, [items[1].resource]);
+  const queries = calls.filter(({ operation }) => operation === "Query").map(({ input }) => input);
+  assert.deepEqual(queries.slice(0, 3).map(query => query.ExclusiveStartKey?.sk), [undefined, book.sk, sourceMetadata.sk]);
+  assert.ok(queries.every(query => query.ConsistentRead && query.ExpressionAttributeValues[":pk"] === ownerPk));
+  assert.deepEqual(queries.slice(-2).map(query => query.ExpressionAttributeValues[":prefix"]), [libraryBookPrefix(SOURCE), libraryBookshelfPrefix(SOURCE)]);
+  assert.deepEqual(queries.map(query => query.Limit), [1, 1, 1, 100, 25, 25]);
+}));
+
+test("whole-library reads discard all buffered pages when activation changes the generation", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedReadableLibrary(execute, control);
+  await seedLibraryItem(execute, { ...readableBook, sk: libraryBookKey(STAGED, BOOK), generationId: STAGED, title: "Activated book" });
+  await seedLibraryItem(execute, { ...defaultShelf, sk: libraryBookshelfKey(STAGED, SHELF), generationId: STAGED });
+  const writer = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await writer.stageGeneration(owner, { ...activeOperation, generationId: STAGED });
+  await writer.markGenerationReady(owner, activationRequest);
+  const order = [];
+  let sourcePages = 0;
+  const reader = createLibraryRepository({ tableName: TABLE, async execute(operation, input) {
+    order.push(operation);
+    if (operation !== "Query") return execute(operation, input);
+    if (input.ExpressionAttributeValues[":prefix"] === libraryGenerationPrefix(SOURCE) && ++sourcePages === 2) {
+      await writer.activateGeneration(owner, activationRequest);
+    }
+    return execute(operation, { ...input, Limit: 1 });
+  } });
+  const result = await reader.readLibrarySnapshot(owner);
+  assert.deepEqual(result.library, { generationId: STAGED, libraryRevision: 5 });
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0].resource.title, "Activated book");
+  assert.equal(sourcePages, 3);
+  assert.deepEqual(order, ["GetItem", "Query", "Query", "Query", "GetItem", "GetItem", "Query", "Query", "Query", "GetItem"]);
+}));
+
+test("fresh page reads can restart once after an ordinary mutation and reject further changes", () => withPrincipal(async owner => {
+  for (const changes of [1, 2]) {
+    const { execute } = createMemoryPort();
+    await seedReadableLibrary(execute);
+    const writer = createLibraryRepository({ tableName: TABLE, execute });
+    const calls = [];
+    let currentBook = readableBook;
+    let writes = 0;
+    const reader = createLibraryRepository({ tableName: TABLE, cursorKey, async execute(operation, input) {
+      calls.push(operation);
+      const result = await execute(operation, input);
+      if (operation === "Query" && writes < changes) {
+        const revised = { ...currentBook, title: "Updated book " + (writes + 1), entityRevision: currentBook.entityRevision + 1 };
+        await writer.commitOrdinaryWrite(owner, { sourceGeneration: SOURCE, sourceLibraryRevision: 4 + writes,
+          expectedEntityRevision: currentBook.entityRevision, item: revised });
+        currentBook = revised;
+        writes++;
+      }
+      return result;
+    } });
+    if (changes === 1) {
+      const page = await reader.readLibraryPage(owner, { limit: 1 });
+      assert.deepEqual(page.library, { generationId: SOURCE, libraryRevision: 5 });
+      assert.equal(page.items[0].resource.title, "Updated book 1");
+    } else {
+      await assert.rejects(reader.readLibraryPage(owner, { limit: 1 }), readFailure("STALE_LIBRARY_REVISION"));
+    }
+    assert.deepEqual(calls, ["GetItem", "Query", "GetItem", "GetItem", "Query", "GetItem"]);
+  }
+}));
+
+test("verified continuations reject stale generation or revision before querying and never restart in flight", () => withPrincipal(async owner => {
+  const { execute } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const writer = createLibraryRepository({ tableName: TABLE, execute });
+  const trace = [];
+  let substitute;
+  let changeInFlight = false;
+  const repository = createLibraryRepository({ tableName: TABLE, cursorKey, async execute(operation, input) {
+    trace.push(operation);
+    if (operation === "GetItem" && substitute) return { Item: substitute };
+    const result = await execute(operation, input);
+    if (operation === "Query" && changeInFlight) {
+      await writer.commitOrdinaryWrite(owner, { ...bookWrite, item: { ...readableBook, entityRevision: 3 } });
+    }
+    return result;
+  } });
+  const { nextCursor: cursor } = await repository.readLibraryPage(owner, { limit: 1 });
+  for (const [generation, code] of [[STAGED, "STALE_GENERATION"], [SOURCE, "STALE_LIBRARY_REVISION"]]) {
+    substitute = { ...unfencedControl, activeGeneration: generation, libraryRevision: 5 };
+    trace.length = 0;
+    await assert.rejects(repository.readLibraryPage(owner, { limit: 1, cursor }), readFailure(code));
+    assert.deepEqual(trace, ["GetItem"]);
+  }
+  substitute = undefined;
+  trace.length = 0;
+  changeInFlight = true;
+  await assert.rejects(repository.readLibraryPage(owner, { limit: 1, cursor }), readFailure("STALE_LIBRARY_REVISION"));
+  assert.deepEqual(trace, ["GetItem", "Query", "GetItem"]);
+}));
+
+test("invalid, tampered, and out-of-scope cursors share one error before CONTROL is read", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const repository = createLibraryRepository({ tableName: TABLE, cursorKey, execute });
+  const { nextCursor: cursor } = await repository.readLibraryPage(owner, { limit: 1 });
+  const tampered = cursor.slice(0, 16) + (cursor[16] === "A" ? "B" : "A") + cursor.slice(17);
+  const before = calls.length;
+  const invalid = error => readFailure("INVALID_CURSOR")(error) && error.message === "Continuation is invalid.";
+  for (const query of [{ cursor: "garbage" }, { cursor: "x".repeat(2049) }, { cursor: tampered, limit: 1 },
+    { cursor, limit: 2 }, { cursor, limit: 1, collection: "bookshelves" }]) {
+    await assert.rejects(repository.readLibraryPage(owner, query), invalid);
+  }
+  const otherKey = createLibraryRepository({ tableName: TABLE, execute, cursorKey: Buffer.alloc(32, 14) });
+  await assert.rejects(otherKey.readLibraryPage(owner, { cursor, limit: 1 }), invalid);
+  await withPrincipal(async other => {
+    await assert.rejects(repository.readLibraryPage(other, { cursor, limit: 1 }), invalid);
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.equal(calls.length, before);
+  await assert.rejects(repository.readLibraryPage(owner, { limit: 51 }), readFailure("INVALID_REQUEST"));
+  await assert.rejects(repository.readLibraryPage(owner, { extra: "unbound" }), readFailure("INVALID_REQUEST"));
+}));
+
+test("missing and unsupported libraries fail without a query or initialization", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  const repository = createLibraryRepository({ tableName: TABLE, execute, cursorKey });
+  await assert.rejects(repository.readLibraryPage(owner), readFailure("LIBRARY_NOT_INITIALIZED"));
+  await seedLibraryItem(execute, { ...unfencedControl, contractVersion: 2 });
+  await assert.rejects(repository.readLibrarySnapshot(owner), readFailure("LIBRARY_UPDATE_REQUIRED"));
+  assert.deepEqual(calls.map(call => call.operation), ["GetItem", "PutItem", "GetItem"]);
 }));
 
 test("an ordinary write conditionally changes the entity and advances CONTROL in one transaction", () => withPrincipal(async owner => {

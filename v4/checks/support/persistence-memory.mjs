@@ -63,6 +63,19 @@ export function createMemoryPort() {
 
   async function execute(operation, input) {
     calls.push(structuredClone({ input, operation }));
+    if (operation === "Query") {
+      const { ":pk": pk, ":prefix": prefix } = input.ExpressionAttributeValues;
+      const lower = input.ExclusiveStartKey?.sk;
+      const partition = compoundKey(input.TableName, pk);
+      const matches = [...items.entries()]
+        .filter(([key, row]) => key.startsWith(partition + "\u0000") && row.sk.startsWith(prefix) && (lower === undefined || row.sk > lower))
+        .map(([, row]) => row)
+        .sort((a, b) => a.sk < b.sk ? -1 : 1);
+      const page = matches.slice(0, input.Limit);
+      return { Items: structuredClone(page),
+        ...(page.length < matches.length && { LastEvaluatedKey: { pk, sk: page.at(-1).sk } }),
+      };
+    }
     if (operation === "TransactWriteItems") {
       const [first, second] = input.TransactItems;
       if (second?.Update?.UpdateExpression === "SET #readyAt = if_not_exists(#readyAt, :now)") {

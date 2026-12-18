@@ -40,12 +40,20 @@ export function libraryGenerationKey(generationId) {
   return `${libraryGenerationPrefix(generationId)}META`;
 }
 
+export function libraryBookPrefix(generationId) {
+  return `${libraryGenerationPrefix(generationId)}BOOK#`;
+}
+
 export function libraryBookKey(generationId, bookId) {
-  return `${libraryGenerationPrefix(generationId)}BOOK#${validateLibraryResourceId(bookId, "book ID")}`;
+  return `${libraryBookPrefix(generationId)}${validateLibraryResourceId(bookId, "book ID")}`;
+}
+
+export function libraryBookshelfPrefix(generationId) {
+  return `${libraryGenerationPrefix(generationId)}SHELF#`;
 }
 
 export function libraryBookshelfKey(generationId, bookshelfId) {
-  return `${libraryGenerationPrefix(generationId)}SHELF#${validateLibraryResourceId(bookshelfId, "bookshelf ID")}`;
+  return `${libraryBookshelfPrefix(generationId)}${validateLibraryResourceId(bookshelfId, "bookshelf ID")}`;
 }
 
 export function libraryIdempotencyKey(operationType, requestKey) {

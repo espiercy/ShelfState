@@ -5,19 +5,75 @@ import {
   createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
 import { createDefaultBookshelf } from "../domain/library.mjs";
+import { LIBRARY_LIMITS, validateBookRecord, validateBookshelfRecord } from "../domain/library-schema.mjs";
 import {
   assertLibraryRevision, assertLibraryTimestamp, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
-  libraryBookKey, libraryBookshelfKey, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
+  libraryBookKey, libraryBookPrefix, libraryBookshelfKey, libraryBookshelfPrefix, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
   libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem, parseLibraryOperationFence, validateLibraryGenerationId,
 } from "../../contracts/library-persistence.mjs";
 import { PersistenceConflictError } from "./identity-account-repository.mjs";
+import { createLibraryCursorCodec } from "./library-cursor.mjs";
 
 const PAGE_SIZE = 100;
+const PAGE_PREFIXES = Object.freeze({ library: libraryGenerationPrefix, books: libraryBookPrefix, bookshelves: libraryBookshelfPrefix });
+const MAX_SNAPSHOT_QUERIES = LIBRARY_LIMITS.books + LIBRARY_LIMITS.bookshelves + 2;
+const READ_ERRORS = Object.freeze({
+  INVALID_CURSOR: "Continuation is invalid.", INVALID_REQUEST: "Request is invalid.",
+  LIBRARY_LIMIT_REACHED: "The library size limit has been reached.", LIBRARY_NOT_INITIALIZED: "Initialize the library first.",
+  LIBRARY_UPDATE_REQUIRED: "The library must be updated before continuing.", STALE_GENERATION: "The active library has changed.",
+  STALE_LIBRARY_REVISION: "The library snapshot has changed.",
+});
 const INITIALIZATION_READBACK_DELAY_MS = 50;
 const WRITER_FENCE_LEASE_MS = 60_000;
 const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
 const SYNTHETIC_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`;
+
+export class LibraryReadError extends Error {
+  constructor(code) {
+    super(READ_ERRORS[code]);
+    this.name = "LibraryReadError";
+    this.code = code;
+  }
+}
+
+function parseReadControl(item, pk) {
+  if (item.itemType === LIBRARY_ITEM_TYPES.CONTROL && Number.isSafeInteger(item.contractVersion)
+    && item.contractVersion > 0 && item.contractVersion !== LIBRARY_CONTRACT_VERSION) {
+    throw new LibraryReadError("LIBRARY_UPDATE_REQUIRED");
+  }
+  return parseLibraryControl(item, pk);
+}
+
+function changedSnapshot(expected, current) {
+  if (current?.activeGeneration !== expected.activeGeneration) return "STALE_GENERATION";
+  if (current.libraryRevision !== expected.libraryRevision) return "STALE_LIBRARY_REVISION";
+  return undefined;
+}
+
+function cursorPosition(decoded, prefixFor) {
+  if (!Array.isArray(decoded) || decoded.length !== 3) throw new LibraryReadError("INVALID_CURSOR");
+  const [activeGeneration, libraryRevision, after] = decoded;
+  try {
+    assertLibraryRevision(libraryRevision);
+    const prefix = prefixFor(activeGeneration);
+    if (typeof after === "string" && after.startsWith(prefix) && after.length > prefix.length) {
+      return { activeGeneration, libraryRevision, after };
+    }
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+  throw new LibraryReadError("INVALID_CURSOR");
+}
+
+function publicPageItems(items, collection) {
+  return Object.freeze(items.filter(item => item.itemType !== LIBRARY_ITEM_TYPES.GENERATION).map(item => {
+    const { pk, sk, generationId, itemType, contractVersion, ...fields } = item;
+    const isBook = itemType === LIBRARY_ITEM_TYPES.BOOK;
+    const resource = isBook ? validateBookRecord(fields) : validateBookshelfRecord(fields);
+    return collection === "library" ? Object.freeze({ kind: isBook ? "book" : "bookshelf", resource }) : resource;
+  }));
+}
 
 function putIfAbsent(tableName, item) {
   return {
@@ -168,10 +224,11 @@ function putOrdinaryEntity(tableName, entity, expectedRevision) {
   };
 }
 
-export function createLibraryRepository({ execute, tableName, now = () => new Date() }) {
+export function createLibraryRepository({ execute, tableName, now = () => new Date(), cursorKey }) {
   if (typeof execute !== "function" || typeof tableName !== "string" || !/^[A-Za-z0-9_.-]{3,255}$/.test(tableName)) {
     throw new TypeError("Library persistence requires an explicit table name and execute operation port.");
   }
+  const cursors = cursorKey === undefined ? undefined : createLibraryCursorCodec(cursorKey);
 
   async function getStrong(pk, sk) {
     const { Item: item } = await execute("GetItem", { TableName: tableName, ConsistentRead: true, Key: { pk, sk } });
@@ -181,9 +238,46 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     return item;
   }
 
-  async function readControl(pk) {
+  async function readControl(pk, parse = parseLibraryControl) {
     const item = await getStrong(pk, LIBRARY_CONTROL_KEY);
-    return item === undefined ? undefined : parseLibraryControl(item, pk);
+    return item === undefined ? undefined : parse(item, pk);
+  }
+
+  async function queryGenerationPage(pk, generationId, prefix, limit, after) {
+    const { Items: items = [], LastEvaluatedKey: next } = await execute("Query", {
+      TableName: tableName, ConsistentRead: true, Limit: limit,
+      KeyConditionExpression: "#pk = :pk AND begins_with(#sk, :prefix)",
+      ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
+      ExpressionAttributeValues: { ":pk": pk, ":prefix": prefix },
+      ...(after !== undefined && { ExclusiveStartKey: { pk, sk: after } }),
+    });
+    const done = next === undefined || (next && Object.getPrototypeOf(next) === Object.prototype && Object.keys(next).length === 0);
+    if (!done && (next?.pk !== pk || typeof next.sk !== "string" || !next.sk.startsWith(prefix)
+      || (after !== undefined && next.sk <= after))) {
+      throw new TypeError("Library pagination returned an invalid continuation key.");
+    }
+    const page = items.map(item => {
+      const parsed = parseLibraryGenerationItem(item, pk, generationId);
+      if (!parsed.sk.startsWith(prefix)) throw new TypeError("Library query returned an item outside its prefix.");
+      return parsed;
+    });
+    return { page, next: done ? undefined : next.sk };
+  }
+
+  async function readCoherently(pk, position, read) {
+    // A continuation already exposed a snapshot. Only fresh reads can discard and restart.
+    for (let retries = position ? 0 : 1; ; retries--) {
+      const before = await readControl(pk, parseReadControl);
+      if (before === undefined) throw new LibraryReadError("LIBRARY_NOT_INITIALIZED");
+      const stale = position && changedSnapshot(position, before);
+      if (stale) throw new LibraryReadError(stale);
+
+      const result = await read(before.activeGeneration);
+      const after = await readControl(pk, parseReadControl);
+      const changed = changedSnapshot(before, after);
+      if (!changed) return { library: Object.freeze({ generationId: before.activeGeneration, libraryRevision: before.libraryRevision }), result };
+      if (!retries) throw new LibraryReadError(changed);
+    }
   }
 
   async function getGenerationItem(principal, generationId, sk) {
@@ -447,28 +541,61 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       return getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
     },
 
+    async readLibraryPage(principal, query = {}) {
+      const pk = ownerPartition(principal);
+      if (!cursors) throw new TypeError("A Library cursor key is required for paged reads.");
+      if (!query || Object.getPrototypeOf(query) !== Object.prototype
+        || Object.keys(query).some(key => !["collection", "limit", "cursor"].includes(key))) {
+        throw new LibraryReadError("INVALID_REQUEST");
+      }
+      const { collection = "library", limit = 25, cursor } = query;
+      if (typeof collection !== "string" || !Object.hasOwn(PAGE_PREFIXES, collection)
+        || !Number.isInteger(limit) || limit < 1 || limit > 50) throw new LibraryReadError("INVALID_REQUEST");
+
+      const prefixFor = PAGE_PREFIXES[collection];
+      const scope = [tableName, pk, collection, limit];
+      const position = cursor === undefined ? undefined : cursorPosition(cursors.decode(scope, cursor), prefixFor);
+      const { library, result: { page, next } } = await readCoherently(pk, position,
+        generationId => queryGenerationPage(pk, generationId, prefixFor(generationId), limit, position?.after));
+      const items = publicPageItems(page, collection);
+      return Object.freeze({ library, items,
+        ...(next !== undefined && { nextCursor: cursors.encode(scope, [library.generationId, library.libraryRevision, next]) }),
+      });
+    },
+
+    async readLibrarySnapshot(principal) {
+      const pk = ownerPartition(principal);
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        const items = [];
+        const counts = { Book: 0, Bookshelf: 0 };
+        const prefix = libraryGenerationPrefix(generationId);
+        let after;
+        for (let pages = 0; pages < MAX_SNAPSHOT_QUERIES; pages++) {
+          const { page, next } = await queryGenerationPage(pk, generationId, prefix, PAGE_SIZE, after);
+          for (const item of page) {
+            if (item.itemType === LIBRARY_ITEM_TYPES.GENERATION) continue;
+            counts[item.itemType]++;
+            items.push(item);
+          }
+          if (counts.Book > LIBRARY_LIMITS.books || counts.Bookshelf > LIBRARY_LIMITS.bookshelves) break;
+          if (next === undefined) return items;
+          after = next;
+        }
+        throw new LibraryReadError("LIBRARY_LIMIT_REACHED");
+      });
+      return Object.freeze({ library, items: publicPageItems(result, "library") });
+    },
+
     // The caller captures the generation from server state. A coherent whole-library read must recheck CONTROL.
     async *readGenerationPages(principal, generationId) {
       const prefix = libraryGenerationPrefix(generationId);
-      let cursor;
+      let after;
       do {
         const pk = ownerPartition(principal);
-        const { Items: items = [], LastEvaluatedKey: next } = await execute("Query", {
-          TableName: tableName, ConsistentRead: true, Limit: PAGE_SIZE,
-          KeyConditionExpression: "#pk = :pk AND begins_with(#sk, :prefix)",
-          ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
-          ExpressionAttributeValues: { ":pk": pk, ":prefix": prefix },
-          ...(cursor && { ExclusiveStartKey: cursor }),
-        });
-        const done = next === undefined || (next && Object.getPrototypeOf(next) === Object.prototype && Object.keys(next).length === 0);
-        if (!done && (next?.pk !== pk || typeof next.sk !== "string" || !next.sk.startsWith(prefix)
-          || (cursor && next.sk <= cursor.sk))) {
-          throw new TypeError("Library pagination returned an invalid continuation key.");
-        }
-        const page = items.map(item => parseLibraryGenerationItem(item, pk, generationId));
-        cursor = done ? undefined : { pk, sk: next.sk };
+        const { page, next } = await queryGenerationPage(pk, generationId, prefix, PAGE_SIZE, after);
+        after = next;
         yield page;
-      } while (cursor);
+      } while (after !== undefined);
     },
 
     async stageGeneration(principal, { generationId, sourceGeneration, sourceLibraryRevision, operationId, attemptId }) {

@@ -31,7 +31,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). See the [atomic library initialization checkpoint](#wp-019-atomic-library-initialization-checkpoint). |
+| Active package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). See the [coherent reads checkpoint](#wp-019-coherent-library-reads-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -46,11 +46,28 @@ A cancellation solely on CONTROL can converge on the persisted winner. An uncert
 of the generation issued by that attempt. A missing row after an in-flight conflict or uncertain response gets one further
 strong read after 50 ms. Unconfirmed outcomes and unrelated persistence errors propagate to the caller.
 
-All 68 focused local checks passed, including nine initializer checks and three OpenAPI regressions. The initializer
-checks cover first creation, contention, existing-state preservation, lost responses, bounded readback, rollback, and
-owner isolation. Independent review found no blocking defects. Development DynamoDB race verification and effective
-runtime permissions for the transactional initialization puts remain open. Coherent pagination and cursor binding
-follow in later WP-019 work.
+The owner accepted Slice 1 at `d4d92a3`. All 68 focused local checks passed, including nine initializer checks and
+three OpenAPI regressions. Independent review found no blocking defects.
+
+## WP-019 coherent library reads checkpoint
+
+Library, Book, and Bookshelf pages use strong queries scoped to the authenticated owner and captured active generation.
+The repository compares strong CONTROL reads around each page and around the complete buffered snapshot used for whole
+reads. A fresh read can discard its first attempt and restart once. A continuation stays bound to its original snapshot
+and rejects generation or revision drift before returning data. Whole reads publish the buffered items only after the
+final check. The repository omits generation metadata from the resource payload and returns the captured generation and
+library revision with each result.
+
+The cursor uses authenticated encryption and binds the owner, table, collection endpoint, effective page size, generation,
+revision, and continuation position. Invalid and out-of-scope cursors produce the same `INVALID_CURSOR` error before a
+CONTROL read. The verified cursor can then surface the approved stale-generation or stale-revision conflict. Missing
+libraries and unsupported CONTROL contract versions return the corresponding initialization or update-required conflict.
+Reads use only `GetItem` and `Query`.
+
+All 57 focused persistence, domain, package-boundary, and OpenAPI checks passed. Independent review found no blocking
+defects. Development DynamoDB verification for initialization and coherent read races, effective runtime IAM, and a stable
+32-byte cursor key shared by runtime instances remain integration obligations. HTTP and export consumers can use these
+repository results when integrated.
 
 ## WP-018 writer-fence lifecycle checkpoint
 

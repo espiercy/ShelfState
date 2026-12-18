@@ -24,13 +24,14 @@ Detailed package rules remain in
 | WP-015 | **Complete and accepted by the owner.** See the [Library domain checkpoint](#wp-015-library-domain-checkpoint). |
 | WP-016 | **Complete and accepted by the owner.** See the [consolidated OpenAPI checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
 | WP-017 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-017-final-human-acceptance). |
+| WP-018 | **Complete and accepted by the owner.** See the [combined real-DynamoDB acceptance record](#wp-018-final-human-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-018 — Generation concurrency and writer-fence engine](V4_IMPLEMENTATION_PLAN.md#wp-018--generation-concurrency-and-writer-fence-engine). See the [generation activation checkpoint](#wp-018-generation-activation-checkpoint). |
+| Next package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). Implementation awaits authorization. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -78,10 +79,43 @@ owner, target generation, operation, attempt and source expectations and perform
 initiation retains the WP-017 idempotency contract. Expiry uses server UTC sampled before dispatch. A request dispatched
 while the fence is live can commit after the wall-clock deadline if a takeover or other conflicting write has yet to commit.
 
-All 62 local Library persistence, idempotency, persistence-contract and package-boundary checks passed. Independent
-review found no blocking defects. The workflow remains responsible for validating and finishing staging before recording
-readiness. Scoped runtime `UpdateItem` permission for CONTROL and generation metadata and mandatory real-DynamoDB race
-verification remain open.
+The owner accepted Slice 3 at `9f7809d`. All 62 local Library persistence, idempotency, persistence-contract and
+package-boundary checks passed. Independent review found no blocking defects. The workflow remains responsible for
+validating and finishing staging before recording readiness.
+
+## WP-018 final human acceptance
+
+The owner accepted WP-018 at `9f7809d` based on the combined direct repository exercises against the development Library
+table. All three competing pairs had distinct DynamoDB request IDs and exactly one service-level winner. Client request
+intervals overlapped by 69.14 ms for an ordinary write versus fence acquisition, 56.16 ms for two fence acquisitions,
+and 72.43 ms for two activation deliveries. DynamoDB conditionally rejected each loser. Neither exercise returned a
+`TransactionConflict`.
+
+The original run remains **PARTIAL**. It verified both ordinary-write gate orderings, renewal and exact-boundary
+takeover with a fresh attempt, incomplete and interrupted staging, stale-attempt rejection, and owner isolation at the
+DynamoDB boundary. After the expected cross-owner activation cancellation, the driver's write-success assertion
+incorrectly rejected the successful recovery `GetItem`. The driver stopped before successful activation and replay.
+Conditional cleanup deleted nine synthetic rows and strong reads verified all 13 planned keys absent.
+
+The driver correction passed six focused local checks. The targeted follow-up **PASSED**. One activation transaction
+switched the active generation, advanced `libraryRevision` once, released the fence, and stored the receipt. Both
+deliveries recovered the same receipt after the driver suppressed the acknowledged winner's response. Stale-generation
+and stale-entity-revision writes failed their respective conditions and rolled back. A subsequent transaction committed
+the entity update, revision advance and idempotency settlement together. A matching replay returned the receipt through
+a strong read and issued no second write. Conditional cleanup deleted eight rows and verified all eight keys absent.
+The successful ordinary-write and activation transactions consumed four write capacity units each. The transaction with
+idempotency settlement consumed six. These are observations from the synthetic exercise.
+
+Both private journals are preserved under the task's local evidence directory.
+
+- `wp018-real-dynamodb-20261216224828989.operation.ndjson`, SHA-256
+  `b0663697f44aca4b3721076c03ae55b9a26f146723435ab504add87d2870b75d`.
+- `wp018-targeted-followup-20261216225322074.operation.ndjson`, SHA-256
+  `f0da166c6be446369f5c3cf795c2a247fa1062d32e26e46e430052b59259f88a`.
+
+The exercises used the approved maintenance identity. Application integration still requires effective permissions under
+the deployed Library runtime role, including scoped `UpdateItem` for CONTROL and generation metadata and the applicable
+transactional actions. The current Library runtime policy remains unattached.
 
 ## WP-017 request identity checkpoint
 

@@ -32,7 +32,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book update and move checkpoint](#wp-020-book-update-and-move-checkpoint). |
+| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book creation checkpoint](#wp-020-book-creation-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -49,9 +49,26 @@ Book transaction. The library revision condition protects the destination check 
 revisions once and returns the committed Book result. A rejected transaction gets a scoped readback to classify the
 conflict without retrying the mutation. PATCH follows the OpenAPI optimistic-precondition contract.
 
-All 37 selected local domain, persistence, package-boundary, and OpenAPI checks passed, including six PATCH checks.
-Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB and direct API
-verification remain open.
+The owner accepted Slice 1 at `ff727bc`. All 37 selected local checks passed, including six PATCH checks. Independent
+review found no blocking defects.
+
+## WP-020 Book creation checkpoint
+
+The local command for `POST /api/v1/books` validates and fingerprints the normalized Book and expected generation under
+the authenticated principal. A matching replay or pending claim is resolved before checking current Library state. A new
+create reads the destination and counts active Books under matching strong CONTROL reads. The same captured generation
+and revision protect destination validity and the collection limit through commit. Missing and foreign destinations
+return the same `RESOURCE_NOT_FOUND` result.
+
+The command issues a UUID v4 and starts `entityRevision` at zero. The existing ordinary-write transaction conditionally
+inserts the Book, advances `libraryRevision` once, and settles the exact claim. The receipt stores the Book ID, creation
+timestamp, generation and committed revision. Matching retries reconstruct the original result from that receipt and
+normalized input, even after a later edit. The receipt contains no Book content. Definite transaction rejections can
+settle a failed receipt. Unconfirmed outcomes use the existing strong readback and pending-claim behavior.
+
+All 64 selected local domain, persistence, idempotency, package-boundary and OpenAPI checks passed, including ten Book
+creation checks. Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB
+and direct API verification remain open, including real request and capacity observations.
 
 ## WP-019 atomic library initialization checkpoint
 

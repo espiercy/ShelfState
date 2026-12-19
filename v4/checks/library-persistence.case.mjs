@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createBook } from "../backend/application/create-book.mjs";
 import { updateBook } from "../backend/application/update-book.mjs";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
 import { identifyIdempotentRequest } from "../backend/domain/idempotency.mjs";
 import { createLibraryRepository, LibraryReadError } from "../backend/persistence/library-repository.mjs";
 import { createIdentityAccountRepository, PersistenceConflictError } from "../backend/persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
+import { LIBRARY_LIMITS } from "../backend/domain/library-schema.mjs";
 import { createAccount, createSession, generateOpaqueIdentifier } from "../contracts/identity-session.mjs";
 import {
   createStagedGeneration, libraryBookKey, libraryBookPrefix, libraryBookshelfKey, libraryBookshelfPrefix,
@@ -45,6 +47,9 @@ const defaultShelf = { ...shelf, name: "My Library", isDefault: true };
 const DESTINATION = "00000000-0000-4000-8000-000000000008";
 const destination = { ...shelf, id: DESTINATION, sk: libraryBookshelfKey(SOURCE, DESTINATION), name: "Reference", isDefault: false };
 const patchRevision = { expectedGeneration: SOURCE, expectedEntityRevision: book.entityRevision };
+const createInput = { expectedGeneration: SOURCE, title: "New Book", author: "Example", pages: 90, progress: 0,
+  status: "not-started", bookshelfId: SHELF, notes: "Only belongs on the Book row" };
+const createKey = "create-book-test";
 const sourceMetadata = createStagedGeneration({ pk: ownerPk, generationId: SOURCE, operationId: OPERATION, attemptId: ATTEMPT, createdAt: MADE });
 
 async function withPrincipal(use, { userId = OWNER, role = "USER", status = "ACTIVE", sessionVersion = 0, at = CLOCK } = {}) {
@@ -77,6 +82,8 @@ async function seedReadableLibrary(execute, state = unfencedControl) {
 }
 
 const readFailure = code => error => error instanceof LibraryReadError && error.code === code;
+const createBookCommand = (library, principal, input = createInput, idempotencyKey = createKey) =>
+  createBook({ library, principal, input, idempotencyKey, at: CLOCK });
 
 test("library key contracts preserve legacy UUID text and separate every item family", () => {
   assert.equal(ownerPk, `USER#${OWNER}`);
@@ -647,6 +654,233 @@ test("Book PATCH rejects a writer fence acquired just before commit without adva
   assert.ok(fence);
   assert.deepEqual(await library.getBook(owner, SOURCE, BOOK), readableBook);
   assert.deepEqual(await library.getControl(owner), { ...unfencedControl, activeOperation: fence });
+}));
+
+test("Book POST creates at revision zero and commits the Book, CONTROL, and bounded receipt together", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const created = await createBookCommand(library, owner);
+  assert.match(created.item.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(created.item.entityRevision, 0);
+  assert.equal(created.item.createdAt, CLOCK);
+  assert.equal(created.item.updatedAt, CLOCK);
+  assert.deepEqual(created.library, { generationId: SOURCE, libraryRevision: 5 });
+  const [{ input: { TransactItems } }] = calls.filter(x => x.operation === "TransactWriteItems");
+  assert.equal(TransactItems.length, 3);
+  const [{ Put: settlement }, { Update: controlUpdate }, { Put: insert }] = TransactItems;
+  assert.equal(settlement.Item.state, "COMPLETED");
+  assert.deepEqual(settlement.Item.result, { kind: "BOOK_CREATED", resourceId: created.item.id, generationId: SOURCE,
+    libraryRevision: 5, createdAt: CLOCK });
+  assert.ok(!JSON.stringify(settlement.Item).includes(createInput.notes));
+  assert.equal(insert.ConditionExpression, "attribute_not_exists(#pk)");
+  assert.equal(insert.Item.pk, ownerPk);
+  assert.equal(insert.Item.sk, libraryBookKey(SOURCE, created.item.id));
+  assert.equal(controlUpdate.ExpressionAttributeValues[":revision"], 4);
+  assert.match(controlUpdate.ConditionExpression, /attribute_not_exists\(#fence\) OR #fence\.#expiry <= :now/);
+  assert.deepEqual(await library.getBook(owner, SOURCE, created.item.id), insert.Item);
+  assert.deepEqual(await library.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  assert.equal(items.size, 6);
+}));
+
+test("Book POST validates input and the idempotency key before reads", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  const library = createLibraryRepository({ tableName: TABLE, execute });
+  for (const invalid of [{ ...createInput, pages: 5.5 }, { ...createInput, title: " " }, { ...createInput, pk: ownerPk },
+    { ...createInput, expectedEntityRevision: 0 }, { ...createInput, progress: 91 }]) {
+    await assert.rejects(createBookCommand(library, owner, invalid), { code: "INVALID_REQUEST" });
+  }
+  await assert.rejects(createBookCommand(library, owner, createInput, "invalid key"), { code: "INVALID_REQUEST" });
+  await assert.rejects(createBookCommand(library, { ...owner }), /server principal/);
+  assert.equal(calls.length, 0);
+}));
+
+test("Book POST makes absent, foreign, and inactive destinations indistinguishable", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  await seedLibraryItem(execute, { ...destination, pk: libraryPartitionKey(OTHER) });
+  await seedLibraryItem(execute, { ...destination, generationId: STAGED, sk: libraryBookshelfKey(STAGED, DESTINATION) });
+  const before = structuredClone(items);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  for (const bookshelfId of [DESTINATION, "00000000-0000-4000-8000-000000000010"]) {
+    await assert.rejects(createBookCommand(library, owner, { ...createInput, bookshelfId }),
+      { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  }
+  assert.deepEqual(items, before);
+  assert.ok(calls.filter(x => x.operation === "GetItem").every(x => x.input.ConsistentRead && x.input.Key.pk === ownerPk));
+  assert.ok(!calls.some(x => x.operation === "TransactWriteItems"));
+}));
+
+test("Book POST enforces the collection limit using coherent Book-only pages", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, defaultShelf);
+  for (let index = 0; index < LIBRARY_LIMITS.books; index++) {
+    const id = "17000000-0000-4000-8000-" + String(index).padStart(12, "0");
+    await seedLibraryItem(execute, { ...readableBook, id, sk: libraryBookKey(SOURCE, id) });
+  }
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  await assert.rejects(createBookCommand(library, owner), { code: "LIBRARY_LIMIT_REACHED" });
+  const pages = calls.filter(x => x.operation === "Query");
+  assert.ok(pages.length > 1);
+  assert.ok(pages.every(x => x.input.ConsistentRead && x.input.ExpressionAttributeValues[":prefix"] === libraryBookPrefix(SOURCE)));
+  assert.ok(!calls.some(x => x.operation === "TransactWriteItems"));
+  assert.equal(items.size, LIBRARY_LIMITS.books + 2);
+}));
+
+test("Book POST rolls back a rejected transaction and settles the definite failure for replay", () => withPrincipal(async owner => {
+  for (const conflict of ["destination", "fence", "collision"]) {
+    const memory = createMemoryPort();
+    await seedReadableLibrary(memory.execute);
+    await seedLibraryItem(memory.execute, destination);
+    const writer = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+    let candidate, existing, cancellation;
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (operation !== "TransactWriteItems") return memory.execute(operation, input);
+      assert.equal(candidate, undefined, "The rejected mutation must not be retried.");
+      candidate = input.TransactItems[2].Put.Item;
+      if (conflict === "destination") {
+        // Model a committed structural change after the create command captured its snapshot.
+        const [removed] = [...memory.items].find(([, row]) => row.sk === destination.sk);
+        const [controlKey] = [...memory.items].find(([, row]) => row.sk === "CONTROL");
+        memory.items.delete(removed);
+        memory.items.set(controlKey, { ...unfencedControl, libraryRevision: 5 });
+      } else if (conflict === "fence") {
+        await writer.acquireWriterFence(owner, source);
+      } else {
+        existing = { ...candidate, title: "Existing Book with colliding ID" };
+        await seedLibraryItem(memory.execute, existing);
+      }
+      try { return await memory.execute(operation, input); } catch (error) {
+        cancellation = error.CancellationReasons;
+        throw error;
+      }
+    } });
+    const input = { ...createInput, bookshelfId: DESTINATION };
+    const code = conflict === "destination" ? "RESOURCE_NOT_FOUND" : "LIBRARY_BUSY";
+    await assert.rejects(createBookCommand(library, owner, input), { code });
+    assert.deepEqual(cancellation.map(x => x.Code), conflict === "collision"
+      ? ["None", "None", "ConditionalCheckFailed"] : ["None", "ConditionalCheckFailed", "None"]);
+    assert.deepEqual(await library.getBook(owner, SOURCE, candidate.id), existing);
+    assert.equal((await library.getControl(owner)).libraryRevision, conflict === "destination" ? 5 : 4);
+    assert.deepEqual(await library.getBook(owner, SOURCE, BOOK), readableBook);
+    const failed = [...memory.items.values()].find(x => x.itemType === "Idempotency");
+    assert.equal(failed.state, "FAILED");
+    assert.deepEqual(failed.result, { kind: "ERROR", code });
+    const calls = memory.calls.length;
+    await assert.rejects(createBookCommand(library, owner, input), { code });
+    assert.deepEqual(memory.calls.slice(calls).map(x => x.operation), ["GetItem"]);
+  }
+}));
+
+test("Book POST returns in-progress guidance and rejects changed input while the first claim is live", () => withPrincipal(async owner => {
+  const memory = createMemoryPort();
+  await seedReadableLibrary(memory.execute);
+  const second = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+  const first = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+    if (operation === "TransactWriteItems") {
+      assert.deepEqual(await createBookCommand(second, owner), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+      await assert.rejects(createBookCommand(second, owner, { ...createInput, title: "Conflicting title" }),
+        { code: "IDEMPOTENCY_CONFLICT" });
+      await assert.rejects(createBookCommand(second, owner, { ...createInput, expectedGeneration: STAGED }),
+        { code: "IDEMPOTENCY_CONFLICT" });
+    }
+    return memory.execute(operation, input);
+  } });
+  const created = await createBookCommand(first, owner);
+  assert.deepEqual(await createBookCommand(second, owner), created);
+  assert.equal(memory.calls.filter(x => x.operation === "TransactWriteItems").length, 1);
+  assert.equal((await second.getControl(owner)).libraryRevision, 5);
+}));
+
+test("Book POST reconstructs the original result after the Book and library revision change", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const original = await createBookCommand(library, owner);
+  await updateBook({ library, principal: owner, bookId: original.item.id, at: CLOCK,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, title: "Later edit" } });
+  const before = structuredClone(items);
+  const earlier = calls.length;
+  // The explicit empty ISBN and the omitted ISBN have the same normalized command identity.
+  assert.deepEqual(await createBookCommand(library, owner, { ...createInput, isbn: "" }), original);
+  assert.deepEqual(calls.slice(earlier).map(x => x.operation), ["GetItem"]);
+  assert.deepEqual(items, before);
+  await assert.rejects(createBookCommand(library, owner, { ...createInput, notes: "Other notes" }), { code: "IDEMPOTENCY_CONFLICT" });
+  assert.equal((await library.getControl(owner)).libraryRevision, 6);
+  assert.equal((await library.getBook(owner, SOURCE, original.item.id)).title, "Later edit");
+}));
+
+test("Book POST recovers a committed response lost after the write, including on the next retry", () => withPrincipal(async owner => {
+  for (const lostReadback of [false, true]) {
+    const memory = createMemoryPort();
+    await seedReadableLibrary(memory.execute);
+    const stopped = new Error("commit response lost");
+    let committed, interrupt = false;
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (interrupt && operation === "GetItem") {
+        interrupt = false;
+        throw new Error("receipt readback unavailable");
+      }
+      const response = await memory.execute(operation, input);
+      if (operation === "TransactWriteItems") {
+        committed = input.TransactItems[2].Put.Item;
+        interrupt = lostReadback;
+        throw stopped;
+      }
+      return response;
+    } });
+    if (lostReadback) await assert.rejects(createBookCommand(library, owner), error => error === stopped);
+    else assert.equal((await createBookCommand(library, owner)).item.id, committed.id);
+    const recovered = await createBookCommand(library, owner);
+    assert.equal(recovered.item.id, committed.id);
+    assert.deepEqual(recovered.library, { generationId: SOURCE, libraryRevision: 5 });
+    assert.equal(memory.calls.filter(x => x.operation === "TransactWriteItems").length, 1);
+  }
+}));
+
+test("Book POST preserves a pending claim when a write outcome cannot be confirmed", () => withPrincipal(async owner => {
+  const memory = createMemoryPort();
+  await seedReadableLibrary(memory.execute);
+  const uncertain = Object.assign(new Error("transaction response timed out"), { name: "TimeoutError" });
+  let attempts = 0;
+  const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute(operation, input) {
+    if (operation === "TransactWriteItems") {
+      attempts++;
+      throw uncertain;
+    }
+    return memory.execute(operation, input);
+  } });
+  await assert.rejects(createBookCommand(library, owner), error => error === uncertain);
+  assert.deepEqual(await createBookCommand(library, owner), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+  assert.equal(attempts, 1);
+  assert.deepEqual(await library.getControl(owner), unfencedControl);
+  const claim = [...memory.items.values()].find(x => x.itemType === "Idempotency");
+  assert.equal(claim.state, "IN_PROGRESS");
+  assert.ok(!Object.hasOwn(claim, "result"));
+  assert.equal(memory.items.size, 5);
+}));
+
+test("Book POST isolates identical idempotency keys and Book writes by authenticated owner", () => withPrincipal(async owner => {
+  const memory = createMemoryPort();
+  await seedReadableLibrary(memory.execute);
+  const otherPk = libraryPartitionKey(OTHER);
+  await seedLibraryItem(memory.execute, { ...unfencedControl, pk: otherPk });
+  const library = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+  const first = await createBookCommand(library, owner);
+  await withPrincipal(async other => {
+    await assert.rejects(createBookCommand(library, other), { code: "RESOURCE_NOT_FOUND" });
+    await seedLibraryItem(memory.execute, { ...defaultShelf, pk: otherPk });
+    const second = await createBookCommand(library, other);
+    assert.notEqual(second.item.id, first.item.id);
+    assert.equal(await library.getBook(other, SOURCE, first.item.id), undefined);
+    assert.equal(await library.getBook(owner, SOURCE, second.item.id), undefined);
+    assert.equal((await library.getControl(other)).libraryRevision, 5);
+  }, { userId: OTHER, role: "ADMIN" });
+  const claims = [...memory.items.values()].filter(x => x.itemType === "Idempotency");
+  assert.deepEqual(new Set(claims.map(x => x.pk)), new Set([ownerPk, otherPk]));
+  assert.equal(new Set(claims.map(x => x.sk)).size, 1);
+  assert.deepEqual(await createBookCommand(library, owner), first);
 }));
 
 test("an ordinary write conditionally changes the entity and advances CONTROL in one transaction", () => withPrincipal(async owner => {

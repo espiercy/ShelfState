@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { isAuthenticatedPrincipal } from "../auth/application-session.mjs";
 import {
   assertLibraryTimestamp, LIBRARY_ITEM_TYPES, libraryIdempotencyKey, libraryOperationKey, libraryPartitionKey,
-  validateLibraryResourceId,
+  assertLibraryRevision, validateLibraryGenerationId, validateLibraryResourceId,
 } from "../../contracts/library-persistence.mjs";
 
 const RECORD_VERSION = 1;
@@ -14,6 +14,7 @@ const MAX_FINGERPRINT_NODES = 1024;
 const HEX_256 = /^[0-9a-f]{64}$/;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const principalForRequest = new WeakMap();
+export const BOOK_CREATE_OPERATION = "book.create";
 
 const REQUEST_FIELDS = ["operationType", "idempotencyKey", "targetId", "content", "preconditions"];
 const CLAIM_FIELDS = ["pk", "sk", "itemType", "contractVersion", "fingerprintVersion", "fingerprint", "claimId",
@@ -22,6 +23,7 @@ const TERMINAL_FIELDS = [...CLAIM_FIELDS, "settledAt", "result"];
 const TERMINAL_ERROR_CODES = new Set([
   "INVALID_REQUEST", "RESOURCE_NOT_FOUND", "STALE_GENERATION", "STALE_ENTITY_REVISION", "STALE_LIBRARY_REVISION",
   "BOOKSHELF_NAME_CONFLICT", "DEFAULT_BOOKSHELF_PROTECTED", "ACCOUNT_STATE_CONFLICT", "REGISTRATION_CLOSED",
+  "LIBRARY_BUSY", "LIBRARY_LIMIT_REACHED", "LIBRARY_UPDATE_REQUIRED",
 ]);
 
 function isPlainObject(value) {
@@ -138,6 +140,14 @@ function validatedResult(result) {
       expectFields(result, ["kind", "statusCode", "resourceId"]);
       if (![200, 201, 202].includes(result.statusCode)) throw new TypeError("Invalid idempotency resource status.");
       validateLibraryResourceId(result.resourceId);
+      break;
+    case "BOOK_CREATED":
+      expectFields(result, ["kind", "resourceId", "generationId", "libraryRevision", "createdAt"]);
+      validateLibraryResourceId(result.resourceId);
+      validateLibraryGenerationId(result.generationId);
+      assertLibraryRevision(result.libraryRevision);
+      if (result.libraryRevision === 0) throw new TypeError("Invalid Book creation result revision.");
+      assertLibraryTimestamp(result.createdAt);
       break;
     case "OPERATION":
       expectFields(result, ["kind", "operationId"]);

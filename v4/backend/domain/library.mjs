@@ -44,6 +44,21 @@ export function createDefaultBookshelf(at = new Date().toISOString()) {
   return newEntity(at, { name: "My Library", isDefault: true });
 }
 
+export function readBookCreation(input) {
+  const { expectedGeneration, ...supplied } = readLibraryCommand(input, BOOK_CREATE);
+  validateLibraryGenerationId(expectedGeneration);
+  return { expectedGeneration, fields: bookFields(supplied) };
+}
+
+export function assertBookCreationCapacity(bookCount) {
+  if (bookCount >= LIBRARY_LIMITS.books) fail("LIMIT_EXCEEDED", "Library book limit reached.");
+}
+
+export function createBookRecord(fields, at) {
+  assertLibraryTimestamp(at);
+  return newEntity(at, fields);
+}
+
 export function readBookUpdate(input) {
   const { expectedGeneration, expectedEntityRevision, ...supplied } = readLibraryCommand(input, BOOK_UPDATE);
   validateLibraryGenerationId(expectedGeneration);
@@ -124,12 +139,11 @@ export function createLibraryDomain({ activeGeneration, books, bookshelves, at =
   return Object.freeze({
     defaultBookshelf,
     createBook(input) {
-      const fields = readLibraryCommand(input, BOOK_CREATE);
-      checkGeneration(fields);
-      if (booksById.size >= LIBRARY_LIMITS.books) fail("LIMIT_EXCEEDED", "Library book limit reached.");
-      const book = bookFields(fields);
-      requireShelf(book.bookshelfId);
-      return newEntity(at, book);
+      const command = readBookCreation(input);
+      checkGeneration(command);
+      assertBookCreationCapacity(booksById.size);
+      requireShelf(command.fields.bookshelfId);
+      return createBookRecord(command.fields, at);
     },
     updateBook(id, input) {
       const patch = readBookUpdate(input);

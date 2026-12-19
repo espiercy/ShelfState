@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isAuthenticatedPrincipal } from "../auth/application-session.mjs";
 import {
-  createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
+  BOOK_CREATE_OPERATION, createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
 import { createDefaultBookshelf } from "../domain/library.mjs";
 import { LIBRARY_LIMITS, validateBookRecord, validateBookshelfRecord } from "../domain/library-schema.mjs";
@@ -28,6 +28,7 @@ const WRITER_FENCE_LEASE_MS = 60_000;
 const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
 const SYNTHETIC_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`;
+const BOOK_CREATE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOK_CREATE_OPERATION}#`;
 
 export class LibraryReadError extends Error {
   constructor(code) {
@@ -409,7 +410,11 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       }
       if (creating && idempotency === undefined) throw new TypeError("Library entity creation requires an idempotency claim.");
 
-      const result = Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
+      const creatingBook = creating && entity.itemType === LIBRARY_ITEM_TYPES.BOOK;
+      const result = creatingBook
+        ? Object.freeze({ kind: "BOOK_CREATED", resourceId: entity.id, generationId: sourceGeneration,
+          libraryRevision: sourceLibraryRevision + 1, createdAt: entity.createdAt })
+        : Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
       const put = putOrdinaryEntity(tableName, entity, expectedEntityRevision);
       const buildWrites = at => {
         assertLibraryTimestamp(at);
@@ -424,7 +429,8 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       if (idempotency !== undefined) {
         const { request, claimId } = idempotency;
         const key = idempotencyRequestKey(request);
-        if (key.pk !== pk || key.sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)) {
+        if (key.pk !== pk || key.sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)
+          || key.sk.startsWith(BOOK_CREATE_IDEMPOTENCY_PREFIX) !== creatingBook) {
           throw new TypeError("Invalid ordinary Library idempotency scope.");
         }
         return settleIdempotency(request, claimId, result.kind, (_pk, at) => ({ result, writes: buildWrites(at) }));
@@ -550,6 +556,27 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         const destination = await getGenerationItem(principal, generationId,
           libraryBookshelfKey(generationId, bookshelfId ?? book.bookshelfId));
         return { book, destination };
+      });
+      return { library, ...result };
+    },
+
+    async readBookCreationContext(principal, { expectedGeneration, bookshelfId }) {
+      const pk = ownerPartition(principal);
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+        const destination = await getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
+        if (destination === undefined) return { destination };
+        const prefix = libraryBookPrefix(generationId);
+        let bookCount = 0;
+        let after;
+        do {
+          const limit = Math.min(PAGE_SIZE, LIBRARY_LIMITS.books - bookCount);
+          const { page, next } = await queryGenerationPage(pk, generationId, prefix, limit, after);
+          if (page.length === 0 && next !== undefined) throw new TypeError("Book count pagination did not advance.");
+          bookCount += page.length;
+          after = next;
+        } while (after !== undefined && bookCount < LIBRARY_LIMITS.books);
+        return { destination, bookCount };
       });
       return { library, ...result };
     },

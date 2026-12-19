@@ -25,13 +25,14 @@ Detailed package rules remain in
 | WP-016 | **Complete and accepted by the owner.** See the [consolidated OpenAPI checkpoint](#wp-016-migration-and-consolidated-contract-checkpoint). |
 | WP-017 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-017-final-human-acceptance). |
 | WP-018 | **Complete and accepted by the owner.** See the [combined real-DynamoDB acceptance record](#wp-018-final-human-acceptance). |
+| WP-019 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-019-final-human-acceptance). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-019 — Coherent library reads and export snapshots](V4_IMPLEMENTATION_PLAN.md#wp-019--coherent-library-reads-and-export-snapshots). See the [coherent reads checkpoint](#wp-019-coherent-library-reads-checkpoint). |
+| Next package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). Implementation awaits authorization. |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -64,10 +65,32 @@ CONTROL read. The verified cursor can then surface the approved stale-generation
 libraries and unsupported CONTROL contract versions return the corresponding initialization or update-required conflict.
 Reads use only `GetItem` and `Query`.
 
-All 57 focused persistence, domain, package-boundary, and OpenAPI checks passed. Independent review found no blocking
-defects. Development DynamoDB verification for initialization and coherent read races, effective runtime IAM, and a stable
-32-byte cursor key shared by runtime instances remain integration obligations. HTTP and export consumers can use these
-repository results when integrated.
+The owner accepted Slice 2 at `4873485`. All 57 focused persistence, domain, package-boundary, and OpenAPI checks passed.
+Independent review found no blocking defects.
+
+## WP-019 final human acceptance
+
+The owner accepted WP-019 at `4873485` after all 12 verification requirements passed against the development Library
+table. The initializer requests had distinct DynamoDB request IDs and overlapped for 69.30 ms. One committed CONTROL,
+the initial generation metadata, and one default shelf. DynamoDB canceled the other with
+`[TransactionConflict, None, None]`. Both callers returned the same persisted library after the driver suppressed the
+acknowledged winner's response. Both losing candidate keys were absent, and repeat initialization issued no write.
+
+Two ordinary writes invalidated both permitted fresh-read attempts. The reader rejected the read after one restart.
+During the whole-snapshot check, activation committed after the second source Query page. The reader discarded the
+source pages and recovered the target snapshot at revision 3. Its result matched the two assembled target
+pages. Stale revision and generation cursors were rejected before Query. The uninitialized and unsupported CONTROL
+cases returned their expected errors, and cross-owner cursor rejection issued no database request.
+
+One conditional cleanup transaction deleted seven synthetic rows. A strongly consistent transactional read verified all
+ten journaled keys absent. The winning initialization consumed six write capacity units. Each of the five Queries in
+the interleaved whole-snapshot read consumed one capacity unit on the synthetic fixture.
+
+Private evidence is in `wp019-real-dynamodb-20261218185214685.operation.ndjson` under the task's local evidence
+directory. SHA-256 `ae940f7fad0ad1c57f99076ed1872ed61eb005be5564e46ea842a0b80e0f0f4c`.
+
+The exercise used the approved maintenance identity. Application integration still requires effective Library runtime
+IAM verification and stable 32-byte cursor-key provisioning shared across runtime instances.
 
 ## WP-018 writer-fence lifecycle checkpoint
 

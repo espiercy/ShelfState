@@ -32,9 +32,26 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Next package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). Implementation awaits authorization. |
+| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book update and move checkpoint](#wp-020-book-update-and-move-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+
+## WP-020 Book update and move checkpoint
+
+The local command for `PATCH /api/v1/books/{bookId}` validates the optimistic tokens and supplied fields before storage
+access. It reads the Book and destination shelf by exact key in the authenticated owner's active generation, with strong
+CONTROL reads around that preparation. It preserves the Book ID and all omitted attributes, including supported legacy
+page counts. A move changes the canonical `bookshelfId`. Missing, foreign, and inactive Books or destinations produce the
+same `RESOURCE_NOT_FOUND` result.
+
+`commitOrdinaryWrite` applies the generation, library revision, entity revision, and writer-fence conditions in the
+Book transaction. The library revision condition protects the destination check through commit. Success advances both
+revisions once and returns the committed Book result. A rejected transaction gets a scoped readback to classify the
+conflict without retrying the mutation. PATCH follows the OpenAPI optimistic-precondition contract.
+
+All 37 selected local domain, persistence, package-boundary, and OpenAPI checks passed, including six PATCH checks.
+Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB and direct API
+verification remain open.
 
 ## WP-019 atomic library initialization checkpoint
 

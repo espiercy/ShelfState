@@ -119,24 +119,40 @@ function dateOnly(value, field) {
   return value;
 }
 
-export function bookFields(input, { allowHistoricalPageCounts = false } = {}) {
-  const { pages, progress, status, classification = "", isbn = "", notes = "", category = "" } = input;
+function pageCount(value, field, allowHistoricalPageCounts) {
   const validNumber = allowHistoricalPageCounts ? Number.isFinite : Number.isSafeInteger;
-  if (!validNumber(pages) || pages <= 0 || pages > LIBRARY_LIMITS.pages) invalid("pages");
-  if (!validNumber(progress) || progress < 0 || progress > pages) invalid("progress");
-  if (!STATUSES.has(status)) invalid("status");
-  if (!CLASSIFICATIONS.has(classification)) invalid("classification");
-  return {
-    title: boundedText(input.title, "title", LIBRARY_LIMITS.titleBytes, { nonblank: true }),
-    author: boundedText(input.author, "author", LIBRARY_LIMITS.authorBytes, { nonblank: true }),
-    pages, progress, classification, status,
-    isbn: boundedText(isbn, "isbn", LIBRARY_LIMITS.isbnBytes),
-    notes: boundedText(notes, "notes", LIBRARY_LIMITS.notesBytes),
-    category: boundedText(category, "category", LIBRARY_LIMITS.categoryBytes),
-    startDate: dateOnly(input.startDate, "startDate"),
-    endDate: dateOnly(input.endDate, "endDate"),
-    bookshelfId: validateLibraryResourceId(input.bookshelfId, "bookshelf ID"),
-  };
+  if (!validNumber(value) || value < 0 || (field === "pages" && value === 0) || value > LIBRARY_LIMITS.pages) invalid(field);
+  return value;
+}
+
+const bookFieldReaders = Object.freeze({
+  title: value => boundedText(value, "title", LIBRARY_LIMITS.titleBytes, { nonblank: true }),
+  author: value => boundedText(value, "author", LIBRARY_LIMITS.authorBytes, { nonblank: true }),
+  pages: (value, historical) => pageCount(value, "pages", historical),
+  progress: (value, historical) => pageCount(value, "progress", historical),
+  status(value) {
+    if (!STATUSES.has(value)) invalid("status");
+    return value;
+  },
+  classification(value = "") {
+    if (!CLASSIFICATIONS.has(value)) invalid("classification");
+    return value;
+  },
+  isbn: (value = "") => boundedText(value, "isbn", LIBRARY_LIMITS.isbnBytes),
+  notes: (value = "") => boundedText(value, "notes", LIBRARY_LIMITS.notesBytes),
+  category: (value = "") => boundedText(value, "category", LIBRARY_LIMITS.categoryBytes),
+  startDate: value => dateOnly(value, "startDate"),
+  endDate: value => dateOnly(value, "endDate"),
+  bookshelfId: value => validateLibraryResourceId(value, "bookshelf ID"),
+});
+
+export function bookFields(input, { allowHistoricalPageCounts = false, partial = false } = {}) {
+  const fields = {};
+  for (const field of BOOK_FIELDS) {
+    if (!partial || Object.hasOwn(input, field)) fields[field] = bookFieldReaders[field](input[field], allowHistoricalPageCounts);
+  }
+  if (fields.progress > fields.pages) invalid("progress");
+  return fields;
 }
 
 function metadata({ id, entityRevision, createdAt, updatedAt }) {

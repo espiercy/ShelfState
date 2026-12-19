@@ -541,6 +541,19 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       return getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
     },
 
+    async readBookUpdateContext(principal, { bookId, expectedGeneration, bookshelfId }) {
+      const pk = ownerPartition(principal);
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+        const book = await getGenerationItem(principal, generationId, libraryBookKey(generationId, bookId));
+        if (book === undefined) return { book };
+        const destination = await getGenerationItem(principal, generationId,
+          libraryBookshelfKey(generationId, bookshelfId ?? book.bookshelfId));
+        return { book, destination };
+      });
+      return { library, ...result };
+    },
+
     async readLibraryPage(principal, query = {}) {
       const pk = ownerPartition(principal);
       if (!cursors) throw new TypeError("A Library cursor key is required for paged reads.");

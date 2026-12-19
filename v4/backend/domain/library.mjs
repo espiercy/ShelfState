@@ -44,6 +44,21 @@ export function createDefaultBookshelf(at = new Date().toISOString()) {
   return newEntity(at, { name: "My Library", isDefault: true });
 }
 
+export function readBookUpdate(input) {
+  const { expectedGeneration, expectedEntityRevision, ...supplied } = readLibraryCommand(input, BOOK_UPDATE);
+  validateLibraryGenerationId(expectedGeneration);
+  assertLibraryRevision(expectedEntityRevision);
+  if (!Object.keys(supplied).length) fail("INVALID_FIELDS", "A Book update requires at least one editable field.");
+  const changes = bookFields(supplied, { partial: true });
+  return { expectedGeneration, expectedEntityRevision, changes };
+}
+
+export function applyBookPatch(current, changes, at) {
+  assertLibraryTimestamp(at);
+  bookFields({ ...current, ...changes }, { allowHistoricalPageCounts: true });
+  return revise(current, at, changes);
+}
+
 // Build rules for one authoritative owner/generation snapshot. Commands produce immutable candidates.
 // A later persistence caller must still apply CONTROL and entity preconditions atomically.
 export function createLibraryDomain({ activeGeneration, books, bookshelves, at = new Date().toISOString() }) {
@@ -117,19 +132,11 @@ export function createLibraryDomain({ activeGeneration, books, bookshelves, at =
       return newEntity(at, book);
     },
     updateBook(id, input) {
-      const fields = readLibraryCommand(input, BOOK_UPDATE);
-      const book = currentEntity(booksById, id, fields);
-      if (!BOOK_FIELDS.some((field) => Object.hasOwn(fields, field))) {
-        fail("INVALID_FIELDS", "A Book update requires at least one editable field.");
-      }
-      for (const field of ["pages", "progress"]) {
-        if (Object.hasOwn(fields, field) && !Number.isSafeInteger(fields[field])) {
-          fail("INVALID_FIELDS", "New page counts must be integers.", field);
-        }
-      }
-      const changes = bookFields({ ...book, ...fields }, { allowHistoricalPageCounts: true });
-      requireShelf(changes.bookshelfId);
-      return revise(book, at, changes);
+      const patch = readBookUpdate(input);
+      const book = currentEntity(booksById, id, patch);
+      const updated = applyBookPatch(book, patch.changes, at);
+      requireShelf(updated.bookshelfId);
+      return updated;
     },
     moveBook(id, input) {
       const fields = readLibraryCommand(input, BOOK_MOVE);

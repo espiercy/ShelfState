@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-16. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-20. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -32,7 +32,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book creation checkpoint](#wp-020-book-creation-checkpoint). |
+| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book deletion checkpoint](#wp-020-book-deletion-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -66,9 +66,23 @@ timestamp, generation and committed revision. Matching retries reconstruct the o
 normalized input, even after a later edit. The receipt contains no Book content. Definite transaction rejections can
 settle a failed receipt. Unconfirmed outcomes use the existing strong readback and pending-claim behavior.
 
-All 64 selected local domain, persistence, idempotency, package-boundary and OpenAPI checks passed, including ten Book
-creation checks. Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB
-and direct API verification remain open, including real request and capacity observations.
+The owner accepted Slice 2 at `0310419`. All 64 selected local domain, persistence, idempotency, package-boundary and
+OpenAPI checks passed, including ten Book creation checks. Independent review found no blocking defects.
+
+## WP-020 Book deletion checkpoint
+
+The local command for `DELETE /api/v1/books/{bookId}` validates the Book ID and both optimistic preconditions before
+storage access. It reads the Book by exact key in the authenticated owner's active generation between strong CONTROL
+reads. Absent, foreign, inactive and already-deleted Books receive the same `RESOURCE_NOT_FOUND` result.
+
+The ordinary-write transaction conditionally removes the Book and advances the library revision once. The transaction
+checks the active generation, observed library revision, Book entity revision and writer-fence availability. A
+rejected transaction leaves state unchanged and uses scoped readback to classify contention. Success is ready for
+the bodyless HTTP 204 contract. DELETE uses the generation and entity revision query preconditions.
+
+All 41 selected local persistence, domain, OpenAPI and package-boundary checks passed, including five Book deletion
+checks. Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB and direct
+API verification remain open, including effective runtime permissions and real request and capacity observations.
 
 ## WP-019 atomic library initialization checkpoint
 

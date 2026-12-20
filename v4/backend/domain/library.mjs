@@ -74,6 +74,14 @@ export function applyBookPatch(current, changes, at) {
   return revise(current, at, changes);
 }
 
+export function readBookDeletion(id, input) {
+  validateLibraryResourceId(id, "book ID");
+  const { expectedGeneration, expectedEntityRevision } = readLibraryCommand(input, MODIFY);
+  validateLibraryGenerationId(expectedGeneration);
+  assertLibraryRevision(expectedEntityRevision);
+  return Object.freeze({ id, expectedGeneration, expectedEntityRevision });
+}
+
 // Build rules for one authoritative owner/generation snapshot. Commands produce immutable candidates.
 // A later persistence caller must still apply CONTROL and entity preconditions atomically.
 export function createLibraryDomain({ activeGeneration, books, bookshelves, at = new Date().toISOString() }) {
@@ -159,9 +167,9 @@ export function createLibraryDomain({ activeGeneration, books, bookshelves, at =
       return revise(book, at, { bookshelfId: fields.bookshelfId });
     },
     planBookDeletion(id, input) {
-      const fields = readLibraryCommand(input, MODIFY);
-      const book = currentEntity(booksById, id, fields);
-      return Object.freeze({ id: book.id, expectedGeneration: activeGeneration, expectedEntityRevision: book.entityRevision });
+      const plan = readBookDeletion(id, input);
+      currentEntity(booksById, id, plan);
+      return plan;
     },
     createBookshelf(input) {
       const fields = readLibraryCommand(input, SHELF_CREATE);

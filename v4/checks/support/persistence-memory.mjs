@@ -6,12 +6,16 @@ export function createMemoryPort() {
     name: "ConditionalCheckFailedException",
   });
 
+  function matchesEntityRevision(item, values) {
+    return !!item && item.itemType === values[":type"] && item.contractVersion === values[":version"]
+      && item.entityRevision === values[":entityRevision"];
+  }
+
   function libraryPutAllowed(put, item) {
     const values = put.ExpressionAttributeValues;
     if (put.ConditionExpression === "attribute_not_exists(#pk)") return item === undefined;
     if (values && Object.hasOwn(values, ":entityRevision")) {
-      return !!item && item.itemType === values[":type"] && item.contractVersion === values[":version"]
-        && item.entityRevision === values[":entityRevision"];
+      return matchesEntityRevision(item, values);
     }
     if (values && Object.hasOwn(values, ":priorClaim")) {
       return !item || (item.itemType === values[":type"] && item.contractVersion === values[":version"]
@@ -105,17 +109,20 @@ export function createMemoryPort() {
       if (update?.UpdateExpression === "SET #revision = #revision + :one REMOVE #fence") {
         const { TableName, Key, ExpressionAttributeValues: values } = update;
         const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
-        const entity = input.TransactItems.at(-1).Put;
-        const entityKey = compoundKey(entity.TableName, entity.Item.pk, entity.Item.sk);
+        const { Put: put, Delete: remove } = input.TransactItems.at(-1);
+        const { pk, sk } = put?.Item ?? remove.Key;
+        const entityKey = compoundKey((put ?? remove).TableName, pk, sk);
+        const entity = items.get(entityKey);
         const allowed = [matchesLibraryControl(control, values) && fenceAvailable(control, values[":now"]),
-          libraryPutAllowed(entity, items.get(entityKey))];
+          put ? libraryPutAllowed(put, entity) : matchesEntityRevision(entity, remove.ExpressionAttributeValues)];
         const settlement = first.Put;
         const settlementKey = settlement && compoundKey(settlement.TableName, settlement.Item.pk, settlement.Item.sk);
         if (settlement) allowed.unshift(libraryPutAllowed(settlement, items.get(settlementKey)));
         checkTransaction(allowed);
         control.libraryRevision += values[":one"];
         delete control.activeOperation;
-        items.set(entityKey, structuredClone(entity.Item));
+        if (put) items.set(entityKey, structuredClone(put.Item));
+        else items.delete(entityKey);
         if (settlement) items.set(settlementKey, structuredClone(settlement.Item));
         return {};
       }

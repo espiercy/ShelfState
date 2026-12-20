@@ -1,9 +1,8 @@
 import { validateLibraryResourceId } from "../../contracts/library-persistence.mjs";
 import { applyBookPatch, readBookUpdate } from "../domain/library.mjs";
 import { LibraryDomainError, validateBookRecord } from "../domain/library-schema.mjs";
-import { PersistenceConflictError } from "../persistence/identity-account-repository.mjs";
+import { bookResourceNotFound, commitBookMutation, readBookForMutation } from "./book-mutation.mjs";
 
-const notFound = () => new LibraryDomainError("RESOURCE_NOT_FOUND", "Resource not found.");
 const invalidRequest = () => new LibraryDomainError("INVALID_REQUEST", "Request is invalid.");
 
 export async function updateBook({ library, principal, bookId, input, at = new Date().toISOString() }) {
@@ -17,20 +16,13 @@ export async function updateBook({ library, principal, bookId, input, at = new D
   }
 
   async function readContext() {
-    let context;
-    try {
-      context = await library.readBookUpdateContext(principal, {
+    const context = await readBookForMutation(
+      () => library.readBookUpdateContext(principal, {
         bookId, expectedGeneration: patch.expectedGeneration, bookshelfId: patch.changes.bookshelfId,
-      });
-    } catch (error) {
-      if (error?.code === "LIBRARY_NOT_INITIALIZED") throw notFound();
-      throw error;
-    }
-    if (context.book === undefined) throw notFound();
-    if (context.book.entityRevision !== patch.expectedEntityRevision) {
-      throw new LibraryDomainError("STALE_ENTITY_REVISION", "The resource has changed.");
-    }
-    if (context.destination === undefined) throw notFound();
+      }),
+      patch.expectedEntityRevision,
+    );
+    if (context.destination === undefined) throw bookResourceNotFound();
     return context;
   }
 
@@ -47,19 +39,10 @@ export async function updateBook({ library, principal, bookId, input, at = new D
     throw error;
   }
   const item = validateBookRecord(updated);
-  try {
-    await library.commitOrdinaryWrite(principal, {
-      sourceGeneration: snapshot.generationId, sourceLibraryRevision: snapshot.libraryRevision,
-      expectedEntityRevision: patch.expectedEntityRevision,
-      item: { ...updated, pk, sk, itemType, contractVersion, generationId },
-    });
-  } catch (error) {
-    if (!(error instanceof PersistenceConflictError)) throw error;
-    const current = await readContext();
-    if (current.library.libraryRevision !== snapshot.libraryRevision) {
-      throw new LibraryDomainError("STALE_LIBRARY_REVISION", "The library snapshot has changed.");
-    }
-    throw new LibraryDomainError("LIBRARY_BUSY", "A library operation is in progress.");
-  }
+  await commitBookMutation(library, principal, {
+    sourceGeneration: snapshot.generationId, sourceLibraryRevision: snapshot.libraryRevision,
+    expectedEntityRevision: patch.expectedEntityRevision,
+    item: { ...updated, pk, sk, itemType, contractVersion, generationId },
+  }, readContext);
   return Object.freeze({ library: Object.freeze({ ...snapshot, libraryRevision: snapshot.libraryRevision + 1 }), item });
 }

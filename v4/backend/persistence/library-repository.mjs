@@ -213,14 +213,12 @@ function generationAttemptCondition(tableName, pk, generationId, fence) {
   };
 }
 
-function putOrdinaryEntity(tableName, entity, expectedRevision) {
-  if (expectedRevision === undefined) return putIfAbsent(tableName, entity);
+function ordinaryEntityCondition(itemType, expectedRevision) {
   return {
-    TableName: tableName, Item: entity,
     ConditionExpression: "#type = :type AND #version = :version AND #entityRevision = :entityRevision",
     ExpressionAttributeNames: { "#type": "itemType", "#version": "contractVersion", "#entityRevision": "entityRevision" },
     ExpressionAttributeValues: {
-      ":type": entity.itemType, ":version": LIBRARY_CONTRACT_VERSION, ":entityRevision": expectedRevision,
+      ":type": itemType, ":version": LIBRARY_CONTRACT_VERSION, ":entityRevision": expectedRevision,
     },
   };
 }
@@ -285,6 +283,19 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     const pk = ownerPartition(principal);
     const item = await getStrong(pk, sk);
     return item === undefined ? undefined : parseLibraryGenerationItem(item, pk, generationId);
+  }
+
+  async function readBookMutationContext(principal, { bookId, expectedGeneration, bookshelfId }, includeDestination) {
+    const pk = ownerPartition(principal);
+    const { library, result } = await readCoherently(pk, undefined, async generationId => {
+      if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+      const book = await getGenerationItem(principal, generationId, libraryBookKey(generationId, bookId));
+      if (book === undefined || !includeDestination) return { book };
+      const destination = await getGenerationItem(principal, generationId,
+        libraryBookshelfKey(generationId, bookshelfId ?? book.bookshelfId));
+      return { book, destination };
+    });
+    return { library, ...result };
   }
 
   async function updateWriterFence(input) {
@@ -393,29 +404,43 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       });
     },
 
-    // The caller supplies a validated server-side entity and the preconditions used to prepare it.
-    async commitOrdinaryWrite(principal, { sourceGeneration, sourceLibraryRevision, expectedEntityRevision, item, idempotency }) {
+    // The caller supplies a validated entity or an exact Book ID and the observed preconditions.
+    async commitOrdinaryWrite(principal, { sourceGeneration, sourceLibraryRevision, expectedEntityRevision, item, deleteBookId, idempotency }) {
       const pk = ownerPartition(principal);
       assertLibraryRevision(sourceLibraryRevision);
       assertLibraryRevision(sourceLibraryRevision + 1);
       validateLibraryGenerationId(sourceGeneration);
-      const entity = parseLibraryGenerationItem(item, pk, sourceGeneration);
-      if (entity.itemType !== LIBRARY_ITEM_TYPES.BOOK && entity.itemType !== LIBRARY_ITEM_TYPES.BOOKSHELF) {
-        throw new TypeError("Ordinary writes require a Library entity.");
-      }
       const creating = expectedEntityRevision === undefined;
       if (!creating) assertLibraryRevision(expectedEntityRevision);
-      if (entity.entityRevision !== (creating ? 0 : expectedEntityRevision + 1)) {
-        throw new TypeError("Invalid next Library entity revision.");
-      }
-      if (creating && idempotency === undefined) throw new TypeError("Library entity creation requires an idempotency claim.");
+      let entityWrite;
+      let result;
+      let creatingBook = false;
+      if (deleteBookId !== undefined) {
+        if (creating || item !== undefined || idempotency !== undefined) throw new TypeError("Book deletion requires an existing entity revision and a Book ID.");
+        entityWrite = { Delete: {
+          TableName: tableName, Key: { pk, sk: libraryBookKey(sourceGeneration, deleteBookId) },
+          ...ordinaryEntityCondition(LIBRARY_ITEM_TYPES.BOOK, expectedEntityRevision),
+        } };
+        result = Object.freeze({ kind: "NO_CONTENT" });
+      } else {
+        const entity = parseLibraryGenerationItem(item, pk, sourceGeneration);
+        if (entity.itemType !== LIBRARY_ITEM_TYPES.BOOK && entity.itemType !== LIBRARY_ITEM_TYPES.BOOKSHELF) {
+          throw new TypeError("Ordinary writes require a Library entity.");
+        }
+        if (entity.entityRevision !== (creating ? 0 : expectedEntityRevision + 1)) {
+          throw new TypeError("Invalid next Library entity revision.");
+        }
+        if (creating && idempotency === undefined) throw new TypeError("Library entity creation requires an idempotency claim.");
 
-      const creatingBook = creating && entity.itemType === LIBRARY_ITEM_TYPES.BOOK;
-      const result = creatingBook
-        ? Object.freeze({ kind: "BOOK_CREATED", resourceId: entity.id, generationId: sourceGeneration,
-          libraryRevision: sourceLibraryRevision + 1, createdAt: entity.createdAt })
-        : Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
-      const put = putOrdinaryEntity(tableName, entity, expectedEntityRevision);
+        creatingBook = creating && entity.itemType === LIBRARY_ITEM_TYPES.BOOK;
+        result = creatingBook
+          ? Object.freeze({ kind: "BOOK_CREATED", resourceId: entity.id, generationId: sourceGeneration,
+            libraryRevision: sourceLibraryRevision + 1, createdAt: entity.createdAt })
+          : Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
+        entityWrite = { Put: creating ? putIfAbsent(tableName, entity) : {
+          TableName: tableName, Item: entity, ...ordinaryEntityCondition(entity.itemType, expectedEntityRevision),
+        } };
+      }
       const buildWrites = at => {
         assertLibraryTimestamp(at);
         const control = availableFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision }, at);
@@ -423,7 +448,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
           ...control,
           UpdateExpression: "SET #revision = #revision + :one REMOVE #fence",
           ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":one": 1 },
-        } }, { Put: put }];
+        } }, entityWrite];
       };
 
       if (idempotency !== undefined) {
@@ -547,17 +572,12 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       return getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
     },
 
-    async readBookUpdateContext(principal, { bookId, expectedGeneration, bookshelfId }) {
-      const pk = ownerPartition(principal);
-      const { library, result } = await readCoherently(pk, undefined, async generationId => {
-        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
-        const book = await getGenerationItem(principal, generationId, libraryBookKey(generationId, bookId));
-        if (book === undefined) return { book };
-        const destination = await getGenerationItem(principal, generationId,
-          libraryBookshelfKey(generationId, bookshelfId ?? book.bookshelfId));
-        return { book, destination };
-      });
-      return { library, ...result };
+    readBookUpdateContext(principal, query) {
+      return readBookMutationContext(principal, query, true);
+    },
+
+    readBookDeletionContext(principal, query) {
+      return readBookMutationContext(principal, query, false);
     },
 
     async readBookCreationContext(principal, { expectedGeneration, bookshelfId }) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createBook } from "../backend/application/create-book.mjs";
+import { deleteBook } from "../backend/application/delete-book.mjs";
 import { updateBook } from "../backend/application/update-book.mjs";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
 import { identifyIdempotentRequest } from "../backend/domain/idempotency.mjs";
@@ -654,6 +655,115 @@ test("Book PATCH rejects a writer fence acquired just before commit without adva
   assert.ok(fence);
   assert.deepEqual(await library.getBook(owner, SOURCE, BOOK), readableBook);
   assert.deepEqual(await library.getControl(owner), { ...unfencedControl, activeOperation: fence });
+}));
+
+test("Book DELETE removes one Book, advances the Library once, and returns 404 on repeat", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const command = { library, principal: owner, bookId: BOOK, input: patchRevision };
+
+  assert.equal(await deleteBook(command), undefined);
+  assert.equal(await library.getBook(owner, SOURCE, BOOK), undefined);
+  assert.deepEqual(await library.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  assert.deepEqual(await library.getBookshelf(owner, SOURCE, SHELF), defaultShelf);
+  assert.deepEqual(await library.getGeneration(owner, SOURCE), sourceMetadata);
+  await assert.rejects(deleteBook(command), { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+
+  const writes = calls.filter(call => call.operation === "TransactWriteItems");
+  assert.equal(writes.length, 1);
+  const [controlWrite, bookWrite] = writes[0].input.TransactItems;
+  assert.equal(writes[0].input.TransactItems.length, 2);
+  assert.deepEqual(controlWrite.Update.Key, { pk: ownerPk, sk: "CONTROL" });
+  assert.deepEqual(bookWrite.Delete.Key, { pk: ownerPk, sk: readableBook.sk });
+  assert.equal(bookWrite.Delete.ConditionExpression, "#type = :type AND #version = :version AND #entityRevision = :entityRevision");
+  assert.deepEqual(bookWrite.Delete.ExpressionAttributeValues, { ":type": "Book", ":version": 1, ":entityRevision": 2 });
+  assert.ok(calls.filter(call => call.operation === "GetItem").every(call => call.input.ConsistentRead));
+  assert.deepEqual(await library.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+}));
+
+test("Book DELETE gives the same 404 for absent, foreign, and inactive Books", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedLibraryItem(execute);
+  await seedLibraryItem(execute, { ...readableBook, pk: libraryPartitionKey(OTHER) });
+  await seedLibraryItem(execute, { ...readableBook, generationId: STAGED, sk: libraryBookKey(STAGED, BOOK) });
+  const before = structuredClone(items);
+  const library = createLibraryRepository({ tableName: TABLE, execute });
+  const notFound = { code: "RESOURCE_NOT_FOUND", message: "Resource not found." };
+  await assert.rejects(deleteBook({ library, principal: owner, bookId: BOOK, input: patchRevision }), notFound);
+  await assert.rejects(deleteBook({ library, principal: owner, bookId: "00000000-0000-4000-8000-000000000010", input: patchRevision }), notFound);
+  assert.ok(calls.filter(call => call.operation === "GetItem").every(({ input }) =>
+    input.ConsistentRead && input.Key.pk === ownerPk && (input.Key.sk === "CONTROL" || input.Key.sk.startsWith(libraryBookPrefix(SOURCE)))));
+  assert.equal(calls.filter(call => call.operation === "TransactWriteItems").length, 0);
+  assert.deepEqual(items, before);
+}));
+
+test("Book DELETE validates both preconditions and rejects stale values before a transaction", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute });
+  const command = { library, principal: owner, bookId: BOOK, input: patchRevision };
+  const before = structuredClone(items);
+  calls.length = 0;
+  for (const invalid of [
+    { ...command, bookId: "invalid" },
+    { ...command, input: { expectedEntityRevision: 2 } },
+    { ...command, input: { expectedGeneration: SOURCE } },
+    { ...command, input: { ...patchRevision, ownerId: OTHER } },
+  ]) {
+    await assert.rejects(deleteBook(invalid), { code: "INVALID_REQUEST" });
+  }
+  assert.equal(calls.length, 0);
+  await assert.rejects(deleteBook({ ...command, input: { ...patchRevision, expectedGeneration: STAGED } }), { code: "STALE_GENERATION" });
+  await assert.rejects(deleteBook({ ...command, input: { ...patchRevision, expectedEntityRevision: 1 } }), { code: "STALE_ENTITY_REVISION" });
+  assert.equal(calls.filter(call => call.operation === "TransactWriteItems").length, 0);
+  assert.deepEqual(items, before);
+}));
+
+test("Book DELETE rolls back when a Book or Library revision changes before commit", () => withPrincipal(async owner => {
+  for (const changeBook of [true, false]) {
+    const { execute, items } = createMemoryPort();
+    await seedReadableLibrary(execute);
+    const writer = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+    const changed = changeBook ? { ...readableBook, title: "Concurrent edit" } : { ...defaultShelf, name: "Concurrent rename" };
+    let afterEdit;
+    let cancellation;
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (operation !== "TransactWriteItems") return execute(operation, input);
+      await writer.commitOrdinaryWrite(owner, { ...source, expectedEntityRevision: changed.entityRevision,
+        item: { ...changed, entityRevision: changed.entityRevision + 1 } });
+      afterEdit = structuredClone(items);
+      try { return await execute(operation, input); } catch (error) {
+        cancellation = error.CancellationReasons;
+        throw error;
+      }
+    } });
+    await assert.rejects(deleteBook({ library, principal: owner, bookId: BOOK, input: patchRevision }),
+      { code: changeBook ? "STALE_ENTITY_REVISION" : "STALE_LIBRARY_REVISION" });
+    assert.deepEqual(cancellation, [{ Code: "ConditionalCheckFailed" }, { Code: changeBook ? "ConditionalCheckFailed" : "None" }]);
+    assert.deepEqual(items, afterEdit);
+    assert.deepEqual(await writer.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  }
+}));
+
+test("Book DELETE rejects a fence acquired before commit and preserves the fenced state", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const writer = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  let fence;
+  let fenced;
+  const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+    if (operation === "TransactWriteItems") {
+      fence = await writer.acquireWriterFence(owner, source);
+      fenced = structuredClone(items);
+    }
+    return execute(operation, input);
+  } });
+  await assert.rejects(deleteBook({ library, principal: owner, bookId: BOOK, input: patchRevision }), { code: "LIBRARY_BUSY" });
+  assert.equal(calls.filter(call => call.operation === "TransactWriteItems").length, 1);
+  assert.deepEqual(items, fenced);
+  assert.deepEqual(await writer.getControl(owner), { ...unfencedControl, activeOperation: fence });
+  assert.deepEqual(await writer.getBook(owner, SOURCE, BOOK), readableBook);
 }));
 
 test("Book POST creates at revision zero and commits the Book, CONTROL, and bounded receipt together", () => withPrincipal(async owner => {

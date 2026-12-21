@@ -131,6 +131,14 @@ candidate. Its rollback permission excludes those IDs. The retained secret has n
 WestEdge v15 and East v6 retain their existing defaults. The Library application's permissions stay in its own role.
 [CloudFormation validation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/validate-stack-deployments.html)
 
+The temporary API execution candidate also permits configuration updates and their rollback on the exact development
+Auth and Health Lambdas. WestEdge v15 supplies Lambda-only `iam:PassRole` for their existing runtime roles. The temporary
+policy keeps every other action on those roles denied. This authority checkpoint preserves the accepted API and edge
+change sets. Keep the API execution bound to the accepted change-set ARN and compare both functions' roles, log groups,
+code digests, and unrelated configuration before and after execution. For Library artifact version
+`W1JlZKX2t0KykSgPqpUxloN59zIF2nS4`, the canonical temporary API execution policy SHA-256 is
+`a5245082a14cc17bf0a62a310564e8b5f99d1630b03a9f3ad668fd1a5a70ffbc`.
+
 Five authority checks and two selected WP-012 regressions passed. The retained ZIP and reviewed templates passed
 offline request construction and the west Toolkit policy-only OPEN/CLOSE projection. Independent review found no
 blocking repository defects. Preflight must still verify effective permissions and exact current resource identities.

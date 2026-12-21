@@ -142,6 +142,41 @@ test("the temporary west preparation policy enables validation reads without res
   ]) assert.notEqual(decision(effective, action, resource, context), "allow", action);
 });
 
+test("WP-020 permits only configuration updates and Lambda role passing for the existing Auth and Health functions", () => {
+  const [, westEdge] = wp020SteadyPolicies();
+  const effective = policies(wp020ApiWestPolicy("execute", version), westEdge);
+  const prepare = policies(wp020ApiWestPolicy("prepare", version), westEdge);
+  const lambdaService = { "iam:PassedToService": "lambda.amazonaws.com" };
+
+  for (const suffix of ["auth", "health"]) {
+    const existingFn = `arn:aws:lambda:${AUTH_REGION}:${AUTH_ACCOUNT}:function:shelfstate-v4-dev-${suffix}`;
+    const existingRole = `arn:aws:iam::${AUTH_ACCOUNT}:role/shelfstate-v4-dev-${suffix}`;
+    assert.equal(decision(effective, "lambda:UpdateFunctionConfiguration", existingFn), "allow");
+    assert.equal(decision(effective, "iam:PassRole", existingRole, lambdaService), "allow");
+    for (const context of [{}, { "iam:PassedToService": "ec2.amazonaws.com" }]) {
+      assert.notEqual(decision(effective, "iam:PassRole", existingRole, context), "allow");
+    }
+    for (const action of ["UpdateFunctionCode", "CreateFunction", "DeleteFunction", "PutFunctionConcurrency",
+      "DeleteFunctionConcurrency", "AddPermission", "RemovePermission"]) {
+      assert.notEqual(decision(effective, `lambda:${action}`, existingFn,
+        { ...tags, "lambda:Principal": "apigateway.amazonaws.com" }), "allow", action);
+    }
+    for (const action of ["PutRolePolicy", "DeleteRolePolicy", "DeleteRole", "UpdateAssumeRolePolicy", "TagRole",
+      "AttachRolePolicy", "DetachRolePolicy", "PutRolePermissionsBoundary", "DeleteRolePermissionsBoundary"]) {
+      assert.equal(decision(effective, `iam:${action}`, existingRole,
+        { "iam:PolicyARN": `arn:aws:iam::${AUTH_ACCOUNT}:policy/shelfstate-v4-dev-auth-transaction-persistence` }), "explicitDeny", action);
+    }
+    for (const unrelated of [existingFn + "-other", existingFn.replace("-dev-", "-prod-"), existingFn.replace(AUTH_REGION, "us-east-1")]) {
+      assert.notEqual(decision(effective, "lambda:UpdateFunctionConfiguration", unrelated), "allow");
+    }
+    for (const unrelated of [existingRole + "-other", existingRole.replace("-dev-", "-prod-")]) {
+      assert.equal(decision(effective, "iam:PassRole", unrelated, lambdaService), "explicitDeny");
+    }
+    assert.notEqual(decision(prepare, "lambda:UpdateFunctionConfiguration", existingFn), "allow");
+    assert.equal(decision(prepare, "iam:PassRole", existingRole, lambdaService), "explicitDeny");
+  }
+});
+
 test("the separate API execution candidate covers named resources and leaves data, existing resources and other stacks protected", () => {
   const candidate = wp020ApiWestPolicy("execute", version);
   const [, westEdge] = wp020SteadyPolicies();

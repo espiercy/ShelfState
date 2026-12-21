@@ -50,7 +50,11 @@ export function decision(document, action, resource, context = {}) {
     assert.notEqual(Object.hasOwn(statement, "Action"), Object.hasOwn(statement, "NotAction"), "Exactly one action selector required");
     assert.notEqual(Object.hasOwn(statement, "Resource"), Object.hasOwn(statement, "NotResource"), "Exactly one resource selector required");
     if (statement.NotAction || statement.NotResource) assert.equal(statement.Effect, "Deny", "Unsupported Allow with negative selector");
-    if (statement.NotAction) assert.deepEqual(list(statement.Resource), ["*"], "Only global Deny NotAction is modeled");
+    if (statement.NotAction && !(list(statement.Resource).length === 1 && list(statement.Resource)[0] === "*")) {
+      assert.equal(statement.NotAction, "iam:PassRole", "Only the role-scoped PassRole exception is modeled");
+      assert.ok(list(statement.Resource).every(arn => /^arn:aws:iam::\d{12}:role\/[\w+=,.@-]+$/.test(arn)),
+        "Expected exact IAM role ARNs");
+    }
     const actionMatch = list(statement.Action ?? statement.NotAction).some(a => matches(a.toLowerCase(), action.toLowerCase()));
     const resourceMatch = list(statement.Resource ?? statement.NotResource).some(r => matches(r, resource));
     if (statement.NotAction ? actionMatch : !actionMatch) continue;

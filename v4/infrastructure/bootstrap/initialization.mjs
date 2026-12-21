@@ -300,14 +300,23 @@ export function callerWindowCap(account, phase, regionalRole, changeSetName, sta
     state, executionBinding, { cognitoPhase, oauthPhase, prefix });
 }
 
-// WP-012 reuses the existing exact-stack UPDATE window. Its integration
-// contract selects the physical stack and derives the change-set name.
+export const WP020_UPDATE_STACKS = Object.freeze({
+  api: AUTH_STACK_ARN,
+  edge: `arn:aws:cloudformation:us-west-2:${AUTH_ACCOUNT}:stack/shelfstate-v4-dev-edge-delivery/0bd52970-e403-11f1-b6a8-0679320b6301`,
+});
+
+// The package contract selects the physical stack and derives the change-set
+// name. WP-020 accepts only the two previously deployed stack identities.
 export function callerWindowCapForUpdate(account, stackArn, regionalRole, changeSetName, state, changeSetId) {
   const t = target(account, ACCOUNT_PROVISIONING_PHASE);
   const prefix = changeSetName.split("-").slice(0, 2).join("-");
-  const name = { "wp012-api": "library-api", "wp012-cognito": "cognito-login", "wp012-edge": "edge-delivery" }[prefix];
-  assert.ok(name, "Expected a WP-012 update component");
-  assertCognitoLoginPhysicalArn(stackArn, `arn:aws:cloudformation:${t.region}:${account}:stack/shelfstate-v4-dev-${name}/`);
+  if (prefix === "wp020-api" || prefix === "wp020-edge") {
+    assert.equal(stackArn, WP020_UPDATE_STACKS[prefix.slice(6)], "WP-020 requires the exact deployed stack ARN");
+  } else {
+    const name = { "wp012-api": "library-api", "wp012-cognito": "cognito-login", "wp012-edge": "edge-delivery" }[prefix];
+    assert.ok(name, "Expected a reviewed WP-012 or WP-020 update component");
+    assertCognitoLoginPhysicalArn(stackArn, `arn:aws:cloudformation:${t.region}:${account}:stack/shelfstate-v4-dev-${name}/`);
+  }
   return buildCallerWindow({ ...t, stackArn }, regionalRole, changeSetName, state, { stackArn, changeSetId }, { oauthPhase: true, prefix });
 }
 

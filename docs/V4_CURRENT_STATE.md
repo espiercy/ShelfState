@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-20. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-21. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -32,7 +32,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Library HTTP integration checkpoint](#wp-020-library-http-integration-checkpoint). |
+| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [deployment authority checkpoint](#wp-020-deployment-authority-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -85,6 +85,8 @@ checks passed, including five Book deletion checks. Independent review found no 
 
 ## WP-020 Library HTTP integration checkpoint
 
+The owner accepted the local implementation at `4b97e1106b3e7c88ced93deffcab5fd8c2ff0edd`.
+
 The dedicated Library API Lambda implements Library initialization and paged reads, along with Book list, item read,
 create, update/move and delete. It reuses the WP-012 opaque session check and grants a server principal from the same
 active, version-matched session that passed CSRF validation. Mutations require the exact application Origin. Book
@@ -113,6 +115,28 @@ and bind that version and the deployed Auth asset. Review the API and edge chang
 including secret creation and the dedicated runtime boundary. Effective runtime IAM and cold-start key retrieval
 still require development verification. One bounded development exercise can cover the mandatory direct API and
 DynamoDB checks, including representative request and capacity observations and exact-key fixture cleanup.
+
+## WP-020 deployment authority checkpoint
+
+The existing exact-stack UPDATE helper accepts the deployed west Library API and edge stack ARNs for WP-020. The
+request constructor checks the recorded WP-012 template baseline and the reviewed WP-020 template. The API request
+binds the verified Library ZIP and its S3 version. The final inline template digest names the change set. The established
+west CDKToolkit OPEN/CLOSE procedure still owns the caller's inline policy. The east caller remains CLOSED.
+
+West v14 and WestEdge v15 cover the existing edge update. The API preparation candidate uses a temporary read-only
+West version for the scoped validation reads if preflight finds those reads missing. Restore v14 before the edge
+window. A separate API execution candidate covers the exact named additions and pre-ID creation and rollback in the
+existing development API. Verify all existing route and integration IDs against the protected list before using that
+candidate. Its rollback permission excludes those IDs. The retained secret has no deletion or value-read grant.
+WestEdge v15 and East v6 retain their existing defaults. The Library application's permissions stay in its own role.
+[CloudFormation validation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/validate-stack-deployments.html)
+
+Five authority checks and two selected WP-012 regressions passed. The retained ZIP and reviewed templates passed
+offline request construction and the west Toolkit policy-only OPEN/CLOSE projection. Independent review found no
+blocking repository defects. Preflight must still verify effective permissions and exact current resource identities.
+Artifact publication, up to four Toolkit-only preparation transitions, and two unexecuted application change sets
+require explicit authority. API and edge execution and live Library runtime IAM and cursor-key verification remain
+separate decisions.
 
 ## WP-019 atomic library initialization checkpoint
 

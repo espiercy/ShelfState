@@ -260,6 +260,8 @@ test("library response statuses, owner non-disclosure and error envelopes stay c
   for (const name of ["TooManyRequests", "Unavailable"]) {
     assert.equal(reference(responses[name].headers["Retry-After"].$ref), spec.components.headers.RetryAfter);
   }
+  assert.equal(reference(responses.Conflict.headers["Retry-After"].$ref), spec.components.headers.RetryAfter);
+  assert.match(operation(booksPath, "post").description, /409 LIBRARY_BUSY with Retry-After: 1/);
   for (const reply of libraryErrors) {
     const { schema: envelope, example } = reply.content[json];
     assert.equal(reference(envelope.allOf[0].$ref), schemas.Error);

@@ -473,7 +473,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
 
     async initializeLibrary(principal) {
       const pk = ownerPartition(principal);
-      const existing = await readControl(pk);
+      const existing = await readControl(pk, parseReadControl);
       if (existing !== undefined) return existing;
 
       const createdAt = now().toISOString();
@@ -497,7 +497,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         const uncertain = initializationOutcomeUnknown(error);
         if (!conflict && !uncertain) throw error;
 
-        const confirm = () => readControl(pk);
+        const confirm = () => readControl(pk, parseReadControl);
         let persisted = await readAfterWriteFailure(confirm, error);
         if (persisted === undefined && (conflict === "TransactionConflict" || uncertain)) {
           await delay(INITIALIZATION_READBACK_DELAY_MS);
@@ -566,6 +566,13 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
 
     getBook(principal, generationId, bookId) {
       return getGenerationItem(principal, generationId, libraryBookKey(generationId, bookId));
+    },
+
+    async readCurrentBook(principal, bookId) {
+      const pk = ownerPartition(principal);
+      const { library, result } = await readCoherently(pk, undefined, generationId =>
+        getGenerationItem(principal, generationId, libraryBookKey(generationId, bookId)));
+      return result === undefined ? undefined : Object.freeze({ library, item: publicPageItems([result], "books")[0] });
     },
 
     getBookshelf(principal, generationId, bookshelfId) {

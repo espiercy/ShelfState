@@ -9,7 +9,7 @@ import { hash } from "./release/schema.mjs";
 const v4 = fileURLToPath(new URL("../", import.meta.url));
 const appFiles = [
   "backend/auth/handler.mjs", "backend/auth/cognito-oauth.mjs", "backend/auth/oauth-handlers.mjs",
-  "backend/auth/account-provisioning.mjs", "backend/auth/application-session.mjs",
+  "backend/auth/account-provisioning.mjs", "backend/auth/application-session.mjs", "backend/http/api-gateway.mjs",
   "backend/persistence/session-auth-repository.mjs", "backend/persistence/identity-account-repository.mjs",
   "contracts/oauth.mjs", "contracts/cognito-login.mjs", "contracts/identity-session.mjs",
 ];
@@ -18,7 +18,7 @@ const readJson = path => JSON.parse(readFileSync(path, "utf8"));
 
 // The reviewed lock currently resolves the runtime closure flat. Stop if a
 // dependency change needs a different layout or platform-specific installation.
-function runtimePackages() {
+function runtimePackages(dependencies) {
   const { packages } = readJson(join(v4, "package-lock.json"));
   const entries = new Map();
   const add = name => {
@@ -39,15 +39,15 @@ function runtimePackages() {
   return [...entries.values()].sort();
 }
 
-export function packageAuthLambda(destination) {
+export function packageLambda(destination, appFiles, dependencies) {
   assert.equal(process.versions.node.split(".")[0], "24", "Use the pinned V4 Node.js 24 runtime");
   const output = resolve(destination);
   assert.match(output, /\.zip$/i);
   assert.ok(!existsSync(output), "Use a new path for the reviewed archive");
   mkdirSync(dirname(output), { recursive: true });
-  const packages = runtimePackages();
+  const packages = runtimePackages(dependencies);
   const tempRoot = resolve(tmpdir());
-  const stage = mkdtempSync(join(tempRoot, "shelfstate-wp010-"));
+  const stage = mkdtempSync(join(tempRoot, "shelfstate-lambda-"));
   try {
     for (const path of [...appFiles, ...packages]) {
       const targetPath = join(stage, path);
@@ -67,12 +67,16 @@ export function packageAuthLambda(destination) {
       : ["zip", ["-q", "-X", "-r", output, ...inputs]];
     execFileSync(program, args, { cwd: stage, stdio: "inherit" });
     const bytes = readFileSync(output);
-    assert.ok(bytes.length < 50 * 1024 * 1024, "Unexpected auth ZIP size");
+    assert.ok(bytes.length < 50 * 1024 * 1024, "Unexpected Lambda ZIP size");
     return { file: output, bytes: bytes.length, sha256: hash(bytes), runtimePackages: packages.length };
   } finally {
-    assert.ok(stage.startsWith(`${tempRoot}${sep}shelfstate-wp010-`) && dirname(stage) === tempRoot);
+    assert.ok(stage.startsWith(`${tempRoot}${sep}shelfstate-lambda-`) && dirname(stage) === tempRoot);
     rmSync(stage, { recursive: true, force: true });
   }
+}
+
+export function packageAuthLambda(destination) {
+  return packageLambda(destination, appFiles, dependencies);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -128,6 +128,7 @@ test("package metadata and lockfile pin only the authorized dependencies", async
   assert.equal(packageMetadata.engines.npm, "11.6.2");
   assert.deepEqual(packageMetadata.dependencies, {
     "@aws-sdk/client-dynamodb": "3.1179.0",
+    "@aws-sdk/client-secrets-manager": "3.1179.0",
     "@aws-sdk/lib-dynamodb": "3.1179.0",
     "aws-cdk-lib": "2.273.0",
     constructs: "10.8.1",

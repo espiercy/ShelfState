@@ -51,19 +51,29 @@ export function createApplicationSessions({ sessions, accounts, provider, now = 
     return (await authenticate(sessionIdentifier))?.session;
   }
 
+  async function usePrincipal(account, use) {
+    const { userId, role, sessionVersion } = account;
+    const principal = Object.freeze({ userId, role, sessionVersion });
+    authenticatedPrincipals.add(principal);
+    try {
+      return await use(principal);
+    } finally {
+      authenticatedPrincipals.delete(principal);
+    }
+  }
+
   return Object.freeze({
     // Scope the server-only principal to an authenticated operation.
     async withAuthenticatedPrincipal(sessionIdentifier, use) {
       const authenticated = await authenticate(sessionIdentifier);
       if (!authenticated) return undefined;
-      const { userId, role, sessionVersion } = authenticated.account;
-      const principal = Object.freeze({ userId, role, sessionVersion });
-      authenticatedPrincipals.add(principal);
-      try {
-        return await use(principal);
-      } finally {
-        authenticatedPrincipals.delete(principal);
-      }
+      return usePrincipal(authenticated.account, use);
+    },
+
+    async withAuthenticatedMutation(credentials, use) {
+      const { account, failure } = await authenticateMutation(credentials);
+      if (failure) return { failure };
+      return { result: await usePrincipal(account, use) };
     },
 
     async issue({ account, cognitoSubject, serverTokenBundle }) {

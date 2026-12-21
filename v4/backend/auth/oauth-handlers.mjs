@@ -18,12 +18,9 @@ import {
   SESSION_REFRESH_PATH,
 } from "../../contracts/oauth.mjs";
 import { createAuthTransaction, generateOpaqueIdentifier, SESSION_ABSOLUTE_MILLISECONDS } from "../../contracts/identity-session.mjs";
+import { readOpaqueCookie, response } from "../http/api-gateway.mjs";
 
 const SESSION_COOKIE_SECONDS = SESSION_ABSOLUTE_MILLISECONDS / 1000;
-const RESPONSE_HEADERS = Object.freeze({
-  "Cache-Control": "no-store",
-  "Referrer-Policy": "no-referrer",
-});
 
 function hostCookie(name, value, maxAge) {
   // The __Host- prefix enforces host-only storage and prevents domain-cookie
@@ -34,40 +31,11 @@ function hostCookie(name, value, maxAge) {
 
 const CLEAR_BINDING = hostCookie(AUTH_BINDING_COOKIE, "", 0);
 
-function readOpaqueCookie(cookies, name) {
-  if (!Array.isArray(cookies)) return undefined;
-  const values = [];
-  for (const header of cookies) {
-    if (typeof header !== "string" || header.length > 8192) return undefined;
-    for (const cookie of header.split(/[;,]/)) {
-      const separator = cookie.indexOf("=");
-      if (separator >= 0 && cookie.slice(0, separator).trim() === name) {
-        values.push(cookie.slice(separator + 1).trim());
-      }
-    }
-  }
-  return values.length === 1 && OPAQUE_BROWSER_VALUE.test(values[0]) ? values[0] : undefined;
-}
-
 function readQuery(raw) {
   if (typeof raw !== "string" || raw.length > 4096) {
     throw new Error("Invalid OAuth query.");
   }
   return new URLSearchParams(raw);
-}
-
-function response(statusCode, { location, cookies, json } = {}) {
-  return {
-    statusCode,
-    headers: {
-      ...RESPONSE_HEADERS,
-      ...(location && { Location: location }),
-      ...(json && { "Content-Type": "application/json" }),
-    },
-    ...(cookies && { cookies }),
-    body: json ? JSON.stringify(json) : "",
-    isBase64Encoded: false,
-  };
 }
 
 function oauthFailure(statusCode = 400) {

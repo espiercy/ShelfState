@@ -81,14 +81,16 @@ const identityOperations = [
   { action: "dynamodb:UpdateItem", keys: invitationWriteKey, transactional: true },
 ];
 const logScope = { Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: `${AUTH_LOG_ARN}:log-stream:*` };
+export const LAMBDA_ENVIRONMENT_KEY = `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/733c67fd-8f34-489d-8927-909986e76955`;
+export const IDENTITY_SESSION_TABLE_KEY = `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/bb9ab842-cdc6-41d7-97e0-cd108b8d14fd`;
 const environmentDecrypt = {
   Action: "kms:Decrypt",
-  Resource: `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/733c67fd-8f34-489d-8927-909986e76955`,
+  Resource: LAMBDA_ENVIRONMENT_KEY,
 };
 const environmentContext = { "kms:EncryptionContext:aws:lambda:FunctionArn": AUTH_FUNCTION_ARN };
 const transactionTableDecrypt = {
   Action: "kms:Decrypt",
-  Resource: `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/bb9ab842-cdc6-41d7-97e0-cd108b8d14fd`,
+  Resource: IDENTITY_SESSION_TABLE_KEY,
 };
 const transactionTableDecryptConditions = {
   "kms:ViaService": `dynamodb.${AUTH_REGION}.amazonaws.com`,

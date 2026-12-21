@@ -32,7 +32,7 @@ Detailed package rules remain in
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Book deletion checkpoint](#wp-020-book-deletion-checkpoint). |
+| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [Library HTTP integration checkpoint](#wp-020-library-http-integration-checkpoint). |
 | Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
 | Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
 
@@ -80,9 +80,39 @@ checks the active generation, observed library revision, Book entity revision an
 rejected transaction leaves state unchanged and uses scoped readback to classify contention. Success is ready for
 the bodyless HTTP 204 contract. DELETE uses the generation and entity revision query preconditions.
 
-All 41 selected local persistence, domain, OpenAPI and package-boundary checks passed, including five Book deletion
-checks. Independent review found no blocking defects. HTTP integration and mandatory development DynamoDB and direct
-API verification remain open, including effective runtime permissions and real request and capacity observations.
+The owner accepted Slice 3 at `caf5080`. All 41 selected local persistence, domain, OpenAPI and package-boundary
+checks passed, including five Book deletion checks. Independent review found no blocking defects.
+
+## WP-020 Library HTTP integration checkpoint
+
+The dedicated Library API Lambda implements Library initialization and paged reads, along with Book list, item read,
+create, update/move and delete. It reuses the WP-012 opaque session check and grants a server principal from the same
+active, version-matched session that passed CSRF validation. Mutations require the exact application Origin. Book
+creation revalidates authorization before replay. A matching pending claim returns `409 LIBRARY_BUSY` with
+`Retry-After: 1`. The OpenAPI contract instructs clients to retry with the same key and semantic inputs.
+
+The development `wp020-library` synthesis phase preserves the existing Auth, Cognito, table, WAF and static origin
+resources. It adds a version-pinned Library Lambda, log group, role, permissions boundary, cursor secret, one API
+integration, seven exact routes and their invoke permissions. The edge adds three uncached Library path behaviors.
+The Library role reads only the required session and account families and uses its own Library access policy. The
+WP-014 policy remains unattached. Runtime Library writes cover initialization, Book mutations and idempotency, with
+transaction-only CONTROL updates and deletes. Standalone writer-fence changes and generation activation remain outside
+this runtime's scope. Item-family and per-owner enforcement use the repository's server-derived keys.
+
+The retained Secrets Manager secret stores the shared cursor key. The environment contains its ARN. The runtime reads
+`AWSCURRENT` once per initialized execution environment with its pinned Secrets Manager client. The same key supports
+cursor continuation across instances. [Secrets Manager GetSecretValue](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html)
+
+All 179 selected HTTP, persistence, auth, contract, packaging and infrastructure checks passed. Independent review
+found no blocking defects. The null event-body handling and stronger assembly guard were verified with 11 targeted
+checks and credential-free CDK synthesis.
+
+Before separately authorized deployment, package the Library Lambda with
+`node v4/scripts/package-library-lambda.mjs <new-output.zip>`, publish and verify its content-addressed S3 version,
+and bind that version and the deployed Auth asset. Review the API and edge change sets and exact execution authority,
+including secret creation and the dedicated runtime boundary. Effective runtime IAM and cold-start key retrieval
+still require development verification. One bounded development exercise can cover the mandatory direct API and
+DynamoDB checks, including representative request and capacity observations and exact-key fixture cleanup.
 
 ## WP-019 atomic library initialization checkpoint
 

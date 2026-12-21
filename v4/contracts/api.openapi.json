@@ -176,7 +176,7 @@
       "post": {
         "operationId": "createBook",
         "summary": "Create a Book in an owned bookshelf",
-        "description": "The server creates the immutable UUID and revision metadata. The requested bookshelf must exist in the owner's active generation. A foreign or absent destination returns the same 404.",
+        "description": "The server creates the immutable UUID and revision metadata. The requested bookshelf must exist in the owner's active generation. A foreign or absent destination returns the same 404. A matching request whose idempotency claim is still pending returns 409 LIBRARY_BUSY with Retry-After: 1. Retry with the same Idempotency-Key and semantic input after that delay.",
         "security": [{"applicationSession": [], "sessionCsrf": []}],
         "parameters": [
           {"$ref": "#/components/parameters/Origin"},
@@ -2948,7 +2948,8 @@
         "description": "Stale optimistic token or cursor, writer fence, uninitialized library, name or default invariant, replay mismatch, compatibility or structural availability conflict. The code identifies the safe corrective action.",
         "headers": {
           "Cache-Control": {"$ref": "#/components/headers/NoStore"},
-          "X-Request-Id": {"$ref": "#/components/headers/RequestId"}
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
         },
         "content": {
           "application/json": {

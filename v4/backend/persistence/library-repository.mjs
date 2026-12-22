@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isAuthenticatedPrincipal } from "../auth/application-session.mjs";
 import {
-  BOOK_CREATE_OPERATION, createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
+  BOOK_CREATE_OPERATION, BOOKSHELF_CREATE_OPERATION, createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
 import { createDefaultBookshelf } from "../domain/library.mjs";
 import { LIBRARY_LIMITS, validateBookRecord, validateBookshelfRecord } from "../domain/library-schema.mjs";
 import {
   assertLibraryRevision, assertLibraryTimestamp, createStagedGeneration, LIBRARY_CONTRACT_VERSION, LIBRARY_CONTROL_KEY, LIBRARY_ITEM_TYPES,
   libraryBookKey, libraryBookPrefix, libraryBookshelfKey, libraryBookshelfPrefix, libraryGenerationKey, libraryGenerationPrefix, libraryIdempotencyProofKey,
-  libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem, parseLibraryOperationFence, validateLibraryGenerationId,
+  libraryPartitionKey, parseLibraryControl, parseLibraryGenerationItem, parseLibraryOperationFence, validateLibraryGenerationId, validateLibraryResourceId,
 } from "../../contracts/library-persistence.mjs";
 import { PersistenceConflictError } from "./identity-account-repository.mjs";
 import { createLibraryCursorCodec } from "./library-cursor.mjs";
@@ -29,6 +29,7 @@ const LIVE_FENCE_CONDITION = "#fence.#expiry > :now";
 export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
 const SYNTHETIC_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`;
 const BOOK_CREATE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOK_CREATE_OPERATION}#`;
+const BOOKSHELF_CREATE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOKSHELF_CREATE_OPERATION}#`;
 
 export class LibraryReadError extends Error {
   constructor(code) {
@@ -285,6 +286,24 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
     return item === undefined ? undefined : parseLibraryGenerationItem(item, pk, generationId);
   }
 
+  async function readActiveBookshelves(pk, generationId, { failOverLimit = false } = {}) {
+    const prefix = libraryBookshelfPrefix(generationId);
+    const max = failOverLimit ? LIBRARY_LIMITS.bookshelves + 1 : LIBRARY_LIMITS.bookshelves;
+    const bookshelves = [];
+    let after;
+    do {
+      const limit = Math.min(PAGE_SIZE, max - bookshelves.length);
+      const { page, next } = await queryGenerationPage(pk, generationId, prefix, limit, after);
+      if (page.length === 0 && next !== undefined) throw new TypeError("Bookshelf pagination did not advance.");
+      bookshelves.push(...page);
+      after = next;
+    } while (after !== undefined && bookshelves.length < max);
+    if (failOverLimit && bookshelves.length > LIBRARY_LIMITS.bookshelves) {
+      throw new LibraryReadError("LIBRARY_LIMIT_REACHED");
+    }
+    return Object.freeze(bookshelves);
+  }
+
   async function readBookMutationContext(principal, { bookId, expectedGeneration, bookshelfId }, includeDestination) {
     const pk = ownerPartition(principal);
     const { library, result } = await readCoherently(pk, undefined, async generationId => {
@@ -415,6 +434,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
       let entityWrite;
       let result;
       let creatingBook = false;
+      let creatingBookshelf = false;
       if (deleteBookId !== undefined) {
         if (creating || item !== undefined || idempotency !== undefined) throw new TypeError("Book deletion requires an existing entity revision and a Book ID.");
         entityWrite = { Delete: {
@@ -433,10 +453,11 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         if (creating && idempotency === undefined) throw new TypeError("Library entity creation requires an idempotency claim.");
 
         creatingBook = creating && entity.itemType === LIBRARY_ITEM_TYPES.BOOK;
-        result = creatingBook
-          ? Object.freeze({ kind: "BOOK_CREATED", resourceId: entity.id, generationId: sourceGeneration,
-            libraryRevision: sourceLibraryRevision + 1, createdAt: entity.createdAt })
-          : Object.freeze({ kind: "RESOURCE", statusCode: creating ? 201 : 200, resourceId: entity.id });
+        creatingBookshelf = creating && entity.itemType === LIBRARY_ITEM_TYPES.BOOKSHELF;
+        result = creatingBook || creatingBookshelf
+          ? Object.freeze({ kind: creatingBook ? "BOOK_CREATED" : "BOOKSHELF_CREATED", resourceId: entity.id,
+            generationId: sourceGeneration, libraryRevision: sourceLibraryRevision + 1, createdAt: entity.createdAt })
+          : Object.freeze({ kind: "RESOURCE", statusCode: 200, resourceId: entity.id });
         entityWrite = { Put: creating ? putIfAbsent(tableName, entity) : {
           TableName: tableName, Item: entity, ...ordinaryEntityCondition(entity.itemType, expectedEntityRevision),
         } };
@@ -455,7 +476,8 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         const { request, claimId } = idempotency;
         const key = idempotencyRequestKey(request);
         if (key.pk !== pk || key.sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)
-          || key.sk.startsWith(BOOK_CREATE_IDEMPOTENCY_PREFIX) !== creatingBook) {
+          || key.sk.startsWith(BOOK_CREATE_IDEMPOTENCY_PREFIX) !== creatingBook
+          || key.sk.startsWith(BOOKSHELF_CREATE_IDEMPOTENCY_PREFIX) !== creatingBookshelf) {
           throw new TypeError("Invalid ordinary Library idempotency scope.");
         }
         return settleIdempotency(request, claimId, result.kind, (_pk, at) => ({ result, writes: buildWrites(at) }));
@@ -577,6 +599,35 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
 
     getBookshelf(principal, generationId, bookshelfId) {
       return getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
+    },
+
+    async readCurrentBookshelf(principal, bookshelfId) {
+      const pk = ownerPartition(principal);
+      validateLibraryResourceId(bookshelfId, "bookshelf ID");
+      const { library, result } = await readCoherently(pk, undefined, generationId =>
+        getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId)));
+      return result === undefined ? undefined : Object.freeze({ library, item: publicPageItems([result], "bookshelves")[0] });
+    },
+
+    async readBookshelfCreationContext(principal, { expectedGeneration }) {
+      const pk = ownerPartition(principal);
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+        return { bookshelves: await readActiveBookshelves(pk, generationId) };
+      });
+      return { library, ...result };
+    },
+
+    async readBookshelfRenameContext(principal, { bookshelfId, expectedGeneration }) {
+      const pk = ownerPartition(principal);
+      validateLibraryResourceId(bookshelfId, "bookshelf ID");
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+        const bookshelf = await getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
+        if (bookshelf === undefined || bookshelf.isDefault) return { bookshelf };
+        return { bookshelf, bookshelves: await readActiveBookshelves(pk, generationId, { failOverLimit: true }) };
+      });
+      return { library, ...result };
     },
 
     readBookUpdateContext(principal, query) {

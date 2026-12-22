@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createBook } from "../backend/application/create-book.mjs";
+import { createBookshelf } from "../backend/application/create-bookshelf.mjs";
 import { deleteBook } from "../backend/application/delete-book.mjs";
+import { renameBookshelf } from "../backend/application/rename-bookshelf.mjs";
 import { updateBook } from "../backend/application/update-book.mjs";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
 import { identifyIdempotentRequest } from "../backend/domain/idempotency.mjs";
@@ -1113,7 +1115,7 @@ test("idempotent creation settles with the fenced write and recovers the receipt
   assert.equal((await repository.getIdempotency(request)).outcome, "IN_PROGRESS");
 
   clock = EXPIRES;
-  const receipt = { kind: "RESOURCE", statusCode: 201, resourceId: SHELF };
+  const receipt = { kind: "BOOKSHELF_CREATED", resourceId: SHELF, generationId: SOURCE, libraryRevision: 5, createdAt: MADE };
   assert.deepEqual(await repository.commitOrdinaryWrite(owner, write), receipt);
   assert.deepEqual(await repository.commitOrdinaryWrite(owner, write), receipt);
   const transactions = calls.filter(call => call.operation === "TransactWriteItems");
@@ -1415,4 +1417,361 @@ test("an activation retry recovers the exact committed receipt after a lost resp
   await assert.rejects(repository.activateGeneration(owner, { ...activationRequest,
     fence: { ...activeOperation, sourceLibraryRevision: 3 } }), PersistenceConflictError);
   assert.deepEqual(await repository.getControl(owner), { ...unfencedControl, activeGeneration: STAGED, libraryRevision: 5 });
+}));
+
+const createShelfInput = { expectedGeneration: SOURCE, name: "  Poetry  " };
+const createShelfKey = "create-shelf-test";
+const createShelfCommand = (library, principal, input = createShelfInput, idempotencyKey = createShelfKey) =>
+  createBookshelf({ library, principal, input, idempotencyKey, at: CLOCK });
+
+test("Bookshelf GET and list return owner-scoped shelves coherently and hide foreign or inactive records", () => withPrincipal(async owner => {
+  const { execute, calls } = createMemoryPort();
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK), cursorKey });
+  await assert.rejects(library.readCurrentBookshelf(owner, "invalid"), /bookshelf ID/);
+  assert.equal(calls.length, 0);
+  await assert.rejects(library.readCurrentBookshelf(owner, SHELF), readFailure("LIBRARY_NOT_INITIALIZED"));
+
+  await seedReadableLibrary(execute);
+  await seedLibraryItem(execute, destination);
+  await seedLibraryItem(execute, { ...destination, pk: libraryPartitionKey(OTHER), id: "00000000-0000-4000-8000-000000000019",
+    sk: libraryBookshelfKey(SOURCE, "00000000-0000-4000-8000-000000000019") });
+  await seedLibraryItem(execute, { ...destination, generationId: STAGED, id: "00000000-0000-4000-8000-000000000020",
+    sk: libraryBookshelfKey(STAGED, "00000000-0000-4000-8000-000000000020") });
+
+  const current = await library.readCurrentBookshelf(owner, DESTINATION);
+  assert.deepEqual(current, {
+    library: { generationId: SOURCE, libraryRevision: 4 },
+    item: { id: DESTINATION, name: "Reference", isDefault: false, entityRevision: 0, createdAt: MADE, updatedAt: CLOCK },
+  });
+  assert.equal(await library.readCurrentBookshelf(owner, "00000000-0000-4000-8000-000000000019"), undefined);
+  assert.equal(await library.readCurrentBookshelf(owner, "00000000-0000-4000-8000-000000000020"), undefined);
+
+  const page1 = await library.readLibraryPage(owner, { collection: "bookshelves", limit: 1 });
+  assert.equal(page1.items.length, 1);
+  assert.ok(page1.nextCursor);
+  const page2 = await library.readLibraryPage(owner, { collection: "bookshelves", limit: 1, cursor: page1.nextCursor });
+  assert.equal(page2.items.length, 1);
+  assert.deepEqual(new Set([page1.items[0].id, page2.items[0].id]), new Set([SHELF, DESTINATION]));
+  assert.ok(page1.items.every(item => !Object.hasOwn(item, "bookIds")));
+}));
+
+test("Bookshelf POST creates a trimmed non-default shelf and commits entity, CONTROL, and bounded receipt together", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const created = await createShelfCommand(library, owner);
+  assert.match(created.item.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(created.item.name, "Poetry");
+  assert.equal(created.item.isDefault, false);
+  assert.equal(created.item.entityRevision, 0);
+  assert.equal(created.item.createdAt, CLOCK);
+  assert.equal(created.item.updatedAt, CLOCK);
+  assert.deepEqual(created.library, { generationId: SOURCE, libraryRevision: 5 });
+
+  const [{ input: { TransactItems } }] = calls.filter(x => x.operation === "TransactWriteItems");
+  assert.equal(TransactItems.length, 3);
+  const [{ Put: settlement }, { Update: controlUpdate }, { Put: insert }] = TransactItems;
+  assert.equal(settlement.Item.state, "COMPLETED");
+  assert.deepEqual(settlement.Item.result, { kind: "BOOKSHELF_CREATED", resourceId: created.item.id,
+    generationId: SOURCE, libraryRevision: 5, createdAt: CLOCK });
+  assert.ok(!JSON.stringify(settlement.Item).includes("Poetry"));
+  assert.equal(insert.ConditionExpression, "attribute_not_exists(#pk)");
+  assert.equal(insert.Item.pk, ownerPk);
+  assert.equal(insert.Item.sk, libraryBookshelfKey(SOURCE, created.item.id));
+  assert.equal(insert.Item.isDefault, false);
+  assert.equal(controlUpdate.ExpressionAttributeValues[":revision"], 4);
+  assert.deepEqual(await library.getBookshelf(owner, SOURCE, created.item.id), insert.Item);
+  assert.deepEqual(await library.getControl(owner), { ...unfencedControl, libraryRevision: 5 });
+  assert.equal(items.size, 6);
+}));
+
+test("Bookshelf POST validates input, key, and principal before storage reads and rejects uninitialized or stale libraries", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  for (const invalid of [
+    { expectedGeneration: SOURCE, name: "   " },
+    { expectedGeneration: SOURCE, name: "🙃".repeat(33) },
+    { expectedGeneration: SOURCE, name: "Valid", isDefault: true },
+    { expectedGeneration: SOURCE, name: "Valid", expectedEntityRevision: 0 },
+    { expectedGeneration: SOURCE, name: "Valid", userId: OTHER },
+    { expectedGeneration: "not-a-uuid", name: "Valid" },
+  ]) {
+    await assert.rejects(createShelfCommand(library, owner, invalid), { code: "INVALID_REQUEST" });
+  }
+  await assert.rejects(createShelfCommand(library, owner, createShelfInput, "invalid key"), { code: "INVALID_REQUEST" });
+  await assert.rejects(createShelfCommand(library, { ...owner }), /server principal/);
+  assert.equal(calls.length, 0);
+
+  await assert.rejects(createShelfCommand(library, owner), { code: "LIBRARY_NOT_INITIALIZED" });
+  assert.equal(items.size, 0);
+
+  await seedReadableLibrary(execute);
+  const beforeStale = calls.length;
+  await assert.rejects(createShelfCommand(library, owner, { expectedGeneration: STAGED, name: "Poetry" }),
+    { code: "STALE_GENERATION" });
+  assert.ok(!calls.slice(beforeStale).some(x => x.operation === "PutItem" || x.operation === "TransactWriteItems"));
+}));
+
+test("Bookshelf POST enforces Unicode/NFC case-insensitive name uniqueness and the 200-shelf collection limit", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const cafeId = "00000000-0000-4000-8000-000000000030";
+  const greekId = "00000000-0000-4000-8000-000000000031";
+  await seedLibraryItem(execute, { ...destination, id: cafeId, sk: libraryBookshelfKey(SOURCE, cafeId), name: "Café" });
+  await seedLibraryItem(execute, { ...destination, id: greekId, sk: libraryBookshelfKey(SOURCE, greekId), name: "ΛΟΓΟΣ" });
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+
+  for (const collision of [" my library ", "MY LIBRARY", "  CAFE\u0301 ", "λογος", "λογοσ"]) {
+    await assert.rejects(createShelfCommand(library, owner, { expectedGeneration: SOURCE, name: collision }),
+      { code: "BOOKSHELF_NAME_CONFLICT", message: "That bookshelf name is already in use." });
+  }
+  assert.ok(!calls.some(x => x.operation === "TransactWriteItems"));
+
+  for (let index = 3; index < LIBRARY_LIMITS.bookshelves; index++) {
+    const id = "21000000-0000-4000-8000-" + String(index).padStart(12, "0");
+    await seedLibraryItem(execute, { ...destination, id, sk: libraryBookshelfKey(SOURCE, id), name: `Shelf ${index}` });
+  }
+  const before = items.size;
+  await assert.rejects(createShelfCommand(library, owner, { expectedGeneration: SOURCE, name: "Shelf 200" }),
+    { code: "LIBRARY_LIMIT_REACHED" });
+  const queries = calls.filter(x => x.operation === "Query");
+  assert.ok(queries.length >= 2);
+  assert.ok(queries.every(x => x.input.ConsistentRead && x.input.ExpressionAttributeValues[":prefix"] === libraryBookshelfPrefix(SOURCE)));
+  assert.equal(items.size, before);
+}));
+
+test("Bookshelf POST settles definite conflicts on concurrent name collision, revision drift, and live fence", () => withPrincipal(async owner => {
+  for (const conflict of ["name", "revision", "fence"]) {
+    const memory = createMemoryPort();
+    await seedReadableLibrary(memory.execute);
+    const writer = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+    let candidate;
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (operation !== "TransactWriteItems") return memory.execute(operation, input);
+      assert.equal(candidate, undefined, "Rejected Bookshelf create must not retry automatically.");
+      candidate = input.TransactItems[2].Put.Item;
+      if (conflict === "name") {
+        await createBookshelf({ library: writer, principal: owner,
+          input: { expectedGeneration: SOURCE, name: "POETRY" }, idempotencyKey: "winner-key", at: CLOCK });
+      } else if (conflict === "revision") {
+        await createBookshelf({ library: writer, principal: owner,
+          input: { expectedGeneration: SOURCE, name: "History" }, idempotencyKey: "other-key", at: CLOCK });
+      } else {
+        await writer.acquireWriterFence(owner, source);
+      }
+      return memory.execute(operation, input);
+    } });
+    const expectedCode = conflict === "name" ? "BOOKSHELF_NAME_CONFLICT"
+      : conflict === "revision" ? "STALE_LIBRARY_REVISION" : "LIBRARY_BUSY";
+    await assert.rejects(createShelfCommand(library, owner), { code: expectedCode });
+    assert.equal(await writer.getBookshelf(owner, SOURCE, candidate.id), undefined);
+    const callsBeforeReplay = memory.calls.length;
+    await assert.rejects(createShelfCommand(library, owner), { code: expectedCode });
+    assert.deepEqual(memory.calls.slice(callsBeforeReplay).map(x => x.operation), ["GetItem"]);
+  }
+}));
+
+test("Bookshelf POST reconstructs original creation after later rename, enforces replay conflicts, and isolates owners", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  const original = await createShelfCommand(library, owner);
+  await renameBookshelf({ library, principal: owner, bookshelfId: original.item.id, at: CLOCK,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Classic Poetry" } });
+
+  const before = structuredClone(items);
+  const earlier = calls.length;
+  // Leading/trailing spaces normalize to the exact same semantic shelf name.
+  assert.deepEqual(await createShelfCommand(library, owner, { expectedGeneration: SOURCE, name: "Poetry" }), original);
+  assert.deepEqual(calls.slice(earlier).map(x => x.operation), ["GetItem"]);
+  assert.deepEqual(items, before);
+  // Different casing is a different display name and must conflict on the same key.
+  await assert.rejects(createShelfCommand(library, owner, { expectedGeneration: SOURCE, name: "POETRY" }),
+    { code: "IDEMPOTENCY_CONFLICT" });
+  assert.equal((await library.getBookshelf(owner, SOURCE, original.item.id)).name, "Classic Poetry");
+
+  // Another owner (including ADMIN) can use the exact same shelf name and idempotency key in their own partition.
+  const otherPk = libraryPartitionKey(OTHER);
+  await seedLibraryItem(execute, { ...unfencedControl, pk: otherPk });
+  await seedLibraryItem(execute, { ...defaultShelf, pk: otherPk });
+  await withPrincipal(async other => {
+    const otherCreated = await createShelfCommand(library, other);
+    assert.notEqual(otherCreated.item.id, original.item.id);
+    assert.equal(await library.getBookshelf(other, SOURCE, original.item.id), undefined);
+    assert.equal(await library.getBookshelf(owner, SOURCE, otherCreated.item.id), undefined);
+  }, { userId: OTHER, role: "ADMIN" });
+}));
+
+test("Bookshelf POST preserves a pending claim on uncertain write and recovers a lost commit response", () => withPrincipal(async owner => {
+  const uncertainMemory = createMemoryPort();
+  await seedReadableLibrary(uncertainMemory.execute);
+  const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+  const uncertainLib = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute(op, input) {
+    if (op === "TransactWriteItems") throw timeout;
+    return uncertainMemory.execute(op, input);
+  } });
+  await assert.rejects(createShelfCommand(uncertainLib, owner), err => err === timeout);
+  assert.deepEqual(await createShelfCommand(uncertainLib, owner), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+
+  const lostMemory = createMemoryPort();
+  await seedReadableLibrary(lostMemory.execute);
+  const lostErr = new Error("response lost after commit");
+  let committed;
+  const lostLib = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(op, input) {
+    const res = await lostMemory.execute(op, input);
+    if (op === "TransactWriteItems") {
+      committed = input.TransactItems[2].Put.Item;
+      throw lostErr;
+    }
+    return res;
+  } });
+  const recovered = await createShelfCommand(lostLib, owner);
+  assert.equal(recovered.item.id, committed.id);
+  assert.deepEqual(recovered.library, { generationId: SOURCE, libraryRevision: 5 });
+  assert.deepEqual(await createShelfCommand(lostLib, owner), recovered);
+  assert.equal(lostMemory.calls.filter(x => x.operation === "TransactWriteItems").length, 1);
+}));
+
+test("Bookshelf PATCH renames non-default shelves, allows self-case updates, and protects default and uniqueness", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  await seedReadableLibrary(execute);
+  await seedLibraryItem(execute, destination);
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+
+  // Input validation before reads.
+  const before = calls.length;
+  for (const invalid of [
+    { bookshelfId: "bad-id", input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Valid" } },
+    { bookshelfId: DESTINATION, input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "  " } },
+    { bookshelfId: DESTINATION, input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Valid", isDefault: true } },
+    { bookshelfId: DESTINATION, input: { expectedGeneration: SOURCE, name: "Valid" } },
+  ]) {
+    await assert.rejects(renameBookshelf({ library, principal: owner, ...invalid, at: CLOCK }), { code: "INVALID_REQUEST" });
+  }
+  await assert.rejects(renameBookshelf({ library, principal: { ...owner }, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Valid" }, at: CLOCK }), /server principal/);
+  assert.equal(calls.length, before);
+
+  // Default shelf protection skips full shelf query.
+  const beforeDefault = calls.length;
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: SHELF,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Renamed Default" }, at: CLOCK }),
+    { code: "DEFAULT_BOOKSHELF_PROTECTED", message: "The default bookshelf is protected." });
+  assert.equal(calls.slice(beforeDefault).filter(x => x.operation === "Query").length, 0);
+
+  // Stale revision on default shelf reports STALE_ENTITY_REVISION before DEFAULT_BOOKSHELF_PROTECTED.
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: SHELF,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 1, name: "Renamed Default" }, at: CLOCK }),
+    { code: "STALE_ENTITY_REVISION" });
+
+  // Collision with default shelf name.
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "  my library " }, at: CLOCK }),
+    { code: "BOOKSHELF_NAME_CONFLICT" });
+
+  // Self-case rename succeeds and advances revisions once.
+  const selfCase = await renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "  REFERENCE " }, at: CLOCK });
+  assert.deepEqual(selfCase, {
+    library: { generationId: SOURCE, libraryRevision: 5 },
+    item: { id: DESTINATION, name: "REFERENCE", isDefault: false, entityRevision: 1, createdAt: MADE, updatedAt: CLOCK },
+  });
+
+  // Normal rename succeeds and advances revisions again.
+  const renamed = await renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 1, name: "  Reading List  " }, at: CLOCK });
+  assert.deepEqual(renamed, {
+    library: { generationId: SOURCE, libraryRevision: 6 },
+    item: { id: DESTINATION, name: "Reading List", isDefault: false, entityRevision: 2, createdAt: MADE, updatedAt: CLOCK },
+  });
+  assert.equal((await library.getBookshelf(owner, SOURCE, DESTINATION)).name, "Reading List");
+  assert.equal((await library.getControl(owner)).libraryRevision, 6);
+
+  // Stale generation and stale entity revision reject before commit.
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: STAGED, expectedEntityRevision: 2, name: "Other" }, at: CLOCK }), { code: "STALE_GENERATION" });
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 1, name: "Other" }, at: CLOCK }), { code: "STALE_ENTITY_REVISION" });
+
+  // Absent, foreign (including ADMIN), inactive-generation, and uninitialized targets are indistinguishable 404.
+  await seedLibraryItem(execute, { ...destination, generationId: STAGED, id: "00000000-0000-4000-8000-000000000041",
+    sk: libraryBookshelfKey(STAGED, "00000000-0000-4000-8000-000000000041") });
+  await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: "00000000-0000-4000-8000-000000000041",
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Other" }, at: CLOCK }),
+    { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  await withPrincipal(async other => {
+    await assert.rejects(renameBookshelf({ library, principal: other, bookshelfId: DESTINATION,
+      input: { expectedGeneration: SOURCE, expectedEntityRevision: 2, name: "Stolen" }, at: CLOCK }),
+      { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  }, { userId: OTHER, role: "ADMIN" });
+  assert.equal((await library.getBookshelf(owner, SOURCE, DESTINATION)).name, "Reading List");
+}));
+
+test("Bookshelf PATCH classifies concurrent name collision, revision drift, entity drift, and live fence on rollback", () => withPrincipal(async owner => {
+  for (const conflict of ["name", "entity", "revision", "fence"]) {
+    const memory = createMemoryPort();
+    await seedReadableLibrary(memory.execute);
+    await seedLibraryItem(memory.execute, destination);
+    const writer = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (operation === "TransactWriteItems") {
+        if (conflict === "name") {
+          await createBookshelf({ library: writer, principal: owner,
+            input: { expectedGeneration: SOURCE, name: "target name" }, idempotencyKey: "race-name", at: CLOCK });
+        } else if (conflict === "entity") {
+          await renameBookshelf({ library: writer, principal: owner, bookshelfId: DESTINATION,
+            input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Concurrent Rename" }, at: CLOCK });
+        } else if (conflict === "revision") {
+          await createBookshelf({ library: writer, principal: owner,
+            input: { expectedGeneration: SOURCE, name: "Unrelated" }, idempotencyKey: "race-rev", at: CLOCK });
+        } else {
+          await writer.acquireWriterFence(owner, source);
+        }
+      }
+      return memory.execute(operation, input);
+    } });
+    const expectedCode = conflict === "name" ? "BOOKSHELF_NAME_CONFLICT"
+      : conflict === "entity" ? "STALE_ENTITY_REVISION"
+        : conflict === "revision" ? "STALE_LIBRARY_REVISION" : "LIBRARY_BUSY";
+    await assert.rejects(renameBookshelf({ library, principal: owner, bookshelfId: DESTINATION,
+      input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Target Name" }, at: CLOCK }), { code: expectedCode });
+    assert.equal((await writer.getBookshelf(owner, SOURCE, DESTINATION)).name,
+      conflict === "entity" ? "Concurrent Rename" : "Reference");
+  }
+}));
+
+test("Bookshelf PATCH succeeds at 200 shelves with exact-Limit trailing cursor and fails closed at 201 shelves", () => withPrincipal(async owner => {
+  const memory = createMemoryPort();
+  await seedReadableLibrary(memory.execute);
+  await seedLibraryItem(memory.execute, destination);
+  for (let index = 2; index < LIBRARY_LIMITS.bookshelves; index++) {
+    const id = "22000000-0000-4000-8000-" + String(index).padStart(12, "0");
+    await seedLibraryItem(memory.execute, { ...destination, id, sk: libraryBookshelfKey(SOURCE, id), name: `Extra ${index}` });
+  }
+  // Reproduce DynamoDB Query behavior where an exact-Limit final page still returns LastEvaluatedKey,
+  // followed by an empty terminal page with no LastEvaluatedKey.
+  let queryCount = 0;
+  const trailingLibrary = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(op, input) {
+    const res = await memory.execute(op, input);
+    if (op === "Query") {
+      queryCount++;
+      if (!res.LastEvaluatedKey && res.Items?.length === input.Limit && res.Items.length > 0) {
+        const last = res.Items.at(-1);
+        return { ...res, LastEvaluatedKey: { pk: last.pk, sk: last.sk } };
+      }
+    }
+    return res;
+  } });
+  const renamed = await renameBookshelf({ library: trailingLibrary, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Valid At 200" }, at: CLOCK });
+  assert.equal(renamed.item.name, "Valid At 200");
+  assert.equal(renamed.item.entityRevision, 1);
+  assert.equal(queryCount, 3);
+
+  // Adding a 201st shelf must fail closed with LIBRARY_LIMIT_REACHED.
+  const overflowId = "22000000-0000-4000-8000-" + String(LIBRARY_LIMITS.bookshelves).padStart(12, "0");
+  await seedLibraryItem(memory.execute, { ...destination, id: overflowId, sk: libraryBookshelfKey(SOURCE, overflowId), name: "Extra 200" });
+  await assert.rejects(renameBookshelf({ library: trailingLibrary, principal: owner, bookshelfId: DESTINATION,
+    input: { expectedGeneration: SOURCE, expectedEntityRevision: 1, name: "Blocked At 201" }, at: CLOCK }),
+    { code: "LIBRARY_LIMIT_REACHED" });
 }));

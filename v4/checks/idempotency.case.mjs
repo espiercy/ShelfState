@@ -163,6 +163,7 @@ test("settlement stores only a bounded result reference or a predefined terminal
   const claim = createIdempotencyClaim(request, AT);
   for (const result of [
     { kind: "OPERATION", operationId: OPERATION }, NO_CONTENT, { kind: "ERROR", code: "STALE_LIBRARY_REVISION" },
+    { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 5, createdAt: AT },
   ]) {
     const record = settleIdempotencyClaim(request, claim, claim.claimId, result, SETTLED);
     assert.deepEqual(inspectIdempotency(request, record, SETTLED), { outcome: "REPLAY", result });
@@ -176,6 +177,8 @@ test("settlement stores only a bounded result reference or a predefined terminal
     { kind: "OPERATION", operationId: OPERATION, signedUrl: "https://example.invalid/" },
     { kind: "RESOURCE", statusCode: 201, resourceId: TARGET, body: { notes: privateText } },
     { kind: "RESOURCE", statusCode: 503, resourceId: TARGET },
+    { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 0, createdAt: AT },
+    { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 1, createdAt: AT, name: "Leaked" },
     { kind: "NO_CONTENT", headers: { "Set-Cookie": "synthetic" } },
     { kind: "ERROR", code: "STALE_LIBRARY_REVISION", message: "Upstream exception and trace" },
     { kind: "ERROR", code: "SERVICE_UNAVAILABLE" },

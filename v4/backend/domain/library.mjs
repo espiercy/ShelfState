@@ -82,6 +82,35 @@ export function readBookDeletion(id, input) {
   return Object.freeze({ id, expectedGeneration, expectedEntityRevision });
 }
 
+export function readBookshelfCreation(input) {
+  const { expectedGeneration, name } = readLibraryCommand(input, SHELF_CREATE);
+  validateLibraryGenerationId(expectedGeneration);
+  return Object.freeze({ expectedGeneration, name: bookshelfName(name) });
+}
+
+export function assertBookshelfCreationCapacity(bookshelfCount) {
+  if (bookshelfCount >= LIBRARY_LIMITS.bookshelves) fail("LIMIT_EXCEEDED", "Library bookshelf limit reached.");
+}
+
+export function createBookshelfRecord(name, at) {
+  assertLibraryTimestamp(at);
+  return newEntity(at, { name: bookshelfName(name), isDefault: false });
+}
+
+export function readBookshelfRename(id, input) {
+  validateLibraryResourceId(id, "bookshelf ID");
+  const { expectedGeneration, expectedEntityRevision, name } = readLibraryCommand(input, SHELF_RENAME);
+  validateLibraryGenerationId(expectedGeneration);
+  assertLibraryRevision(expectedEntityRevision);
+  return Object.freeze({ id, expectedGeneration, expectedEntityRevision, name: bookshelfName(name) });
+}
+
+export function applyBookshelfRename(current, name, at) {
+  assertLibraryTimestamp(at);
+  if (current.isDefault) fail("DEFAULT_PROTECTED", "The default bookshelf cannot be renamed or deleted.");
+  return revise(current, at, { name: bookshelfName(name) });
+}
+
 // Build rules for one authoritative owner/generation snapshot. Commands produce immutable candidates.
 // A later persistence caller must still apply CONTROL and entity preconditions atomically.
 export function createLibraryDomain({ activeGeneration, books, bookshelves, at = new Date().toISOString() }) {

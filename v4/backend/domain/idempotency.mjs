@@ -15,6 +15,7 @@ const HEX_256 = /^[0-9a-f]{64}$/;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const principalForRequest = new WeakMap();
 export const BOOK_CREATE_OPERATION = "book.create";
+export const BOOKSHELF_CREATE_OPERATION = "bookshelf.create";
 
 const REQUEST_FIELDS = ["operationType", "idempotencyKey", "targetId", "content", "preconditions"];
 const CLAIM_FIELDS = ["pk", "sk", "itemType", "contractVersion", "fingerprintVersion", "fingerprint", "claimId",
@@ -142,11 +143,12 @@ function validatedResult(result) {
       validateLibraryResourceId(result.resourceId);
       break;
     case "BOOK_CREATED":
+    case "BOOKSHELF_CREATED":
       expectFields(result, ["kind", "resourceId", "generationId", "libraryRevision", "createdAt"]);
       validateLibraryResourceId(result.resourceId);
       validateLibraryGenerationId(result.generationId);
       assertLibraryRevision(result.libraryRevision);
-      if (result.libraryRevision === 0) throw new TypeError("Invalid Book creation result revision.");
+      if (result.libraryRevision === 0) throw new TypeError("Invalid entity creation result revision.");
       assertLibraryTimestamp(result.createdAt);
       break;
     case "OPERATION":

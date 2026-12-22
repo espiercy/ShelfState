@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDefaultBookshelf, createLibraryDomain } from "../backend/domain/library.mjs";
+import {
+  applyBookshelfRename, assertBookshelfCreationCapacity, createBookshelfRecord, createDefaultBookshelf,
+  createLibraryDomain, readBookshelfCreation, readBookshelfRename,
+} from "../backend/domain/library.mjs";
 import {
   LIBRARY_LIMITS, bookshelfNameKey, decodeLibraryCommandJson, normalizeLegacyBook, validateBookRecord,
 } from "../backend/domain/library-schema.mjs";
@@ -112,6 +115,35 @@ test("the default is identified by its flag and cannot be renamed or deleted", (
   assert.throws(() => domain({ bookshelves: [otherShelf] }), { code: "INVALID_DEFAULT" });
   assert.throws(() => domain({ bookshelves: [defaultShelf, { ...otherShelf, isDefault: true }] }), { code: "INVALID_DEFAULT" });
   assert.throws(() => domain({ bookshelves: [{ ...defaultShelf, isDefault: "true" }, otherShelf] }), { code: "INVALID_FIELDS" });
+});
+
+test("stateless bookshelf command helpers enforce bounds, trimming, default protection, and revision limits", () => {
+  const createCmd = readBookshelfCreation({ expectedGeneration: generation, name: "  New Shelf  " });
+  assert.deepEqual(createCmd, { expectedGeneration: generation, name: "New Shelf" });
+  assert.throws(() => readBookshelfCreation({ expectedGeneration: generation, name: "   " }), { code: "INVALID_FIELDS", field: "name" });
+  assert.throws(() => readBookshelfCreation({ expectedGeneration: generation, name: "Valid", isDefault: true }), { code: "INVALID_FIELDS" });
+  assert.doesNotThrow(() => assertBookshelfCreationCapacity(LIBRARY_LIMITS.bookshelves - 1));
+  assert.throws(() => assertBookshelfCreationCapacity(LIBRARY_LIMITS.bookshelves), { code: "LIMIT_EXCEEDED" });
+  const created = createBookshelfRecord("  New Shelf  ", later);
+  assert.equal(created.name, "New Shelf");
+  assert.equal(created.isDefault, false);
+  assert.equal(created.entityRevision, 0);
+  assert.equal(created.createdAt, later);
+  assert.equal(created.updatedAt, later);
+
+  const renameCmd = readBookshelfRename(otherShelf.id, { ...revision, name: "  Renamed  " });
+  assert.deepEqual(renameCmd, { id: otherShelf.id, ...revision, name: "Renamed" });
+  assert.throws(() => readBookshelfRename("bad-id", { ...revision, name: "Valid" }), TypeError);
+  assert.throws(() => applyBookshelfRename(defaultShelf, "Changed", later), { code: "DEFAULT_PROTECTED" });
+  const renamed = applyBookshelfRename(otherShelf, "  Renamed  ", later);
+  assert.equal(renamed.id, otherShelf.id);
+  assert.equal(renamed.name, "Renamed");
+  assert.equal(renamed.isDefault, false);
+  assert.equal(renamed.entityRevision, 4);
+  assert.equal(renamed.createdAt, at);
+  assert.equal(renamed.updatedAt, later);
+  assert.throws(() => applyBookshelfRename({ ...otherShelf, entityRevision: Number.MAX_SAFE_INTEGER }, "Renamed", later),
+    { code: "LIMIT_EXCEEDED" });
 });
 
 test("normalized names collide for creation, rename and library validation", () => {

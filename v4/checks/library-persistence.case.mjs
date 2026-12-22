@@ -3,6 +3,7 @@ import test from "node:test";
 import { createBook } from "../backend/application/create-book.mjs";
 import { createBookshelf } from "../backend/application/create-bookshelf.mjs";
 import { deleteBook } from "../backend/application/delete-book.mjs";
+import { deleteBookshelf } from "../backend/application/delete-bookshelf.mjs";
 import { renameBookshelf } from "../backend/application/rename-bookshelf.mjs";
 import { updateBook } from "../backend/application/update-book.mjs";
 import { createApplicationSessions } from "../backend/auth/application-session.mjs";
@@ -1773,5 +1774,264 @@ test("Bookshelf PATCH succeeds at 200 shelves with exact-Limit trailing cursor a
   await seedLibraryItem(memory.execute, { ...destination, id: overflowId, sk: libraryBookshelfKey(SOURCE, overflowId), name: "Extra 200" });
   await assert.rejects(renameBookshelf({ library: trailingLibrary, principal: owner, bookshelfId: DESTINATION,
     input: { expectedGeneration: SOURCE, expectedEntityRevision: 1, name: "Blocked At 201" }, at: CLOCK }),
+    { code: "LIBRARY_LIMIT_REACHED" });
+}));
+
+const deleteShelfInput = { expectedGeneration: SOURCE, expectedEntityRevision: 0 };
+const deleteShelfKey = "delete-shelf-test";
+const deleteShelfCommand = (library, principal, bookshelfId = DESTINATION, input = deleteShelfInput, idempotencyKey = deleteShelfKey) =>
+  deleteBookshelf({ library, principal, bookshelfId, input, idempotencyKey, at: CLOCK });
+
+test("Bookshelf DELETE validates input, forbids destination override, protects default, and hides foreign or absent shelves", () => withPrincipal(async owner => {
+  const { execute, calls, items } = createMemoryPort();
+  const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+  for (const invalid of [
+    { bookshelfId: "bad-id", input: deleteShelfInput, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: { expectedGeneration: SOURCE }, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: { expectedEntityRevision: 0 }, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: { ...deleteShelfInput, destinationBookshelfId: SHELF }, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: { ...deleteShelfInput, bookshelfId: SHELF }, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: { ...deleteShelfInput, userId: OTHER }, key: deleteShelfKey },
+    { bookshelfId: DESTINATION, input: deleteShelfInput, key: "invalid key" },
+  ]) {
+    await assert.rejects(deleteShelfCommand(library, owner, invalid.bookshelfId, invalid.input, invalid.key),
+      { code: "INVALID_REQUEST" });
+  }
+  await assert.rejects(deleteShelfCommand(library, { ...owner }), /server principal/);
+  assert.equal(calls.length, 0);
+
+  // Uninitialized library returns non-disclosing RESOURCE_NOT_FOUND with no claim created.
+  await assert.rejects(deleteShelfCommand(library, owner), { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  assert.equal(items.size, 0);
+
+  await seedReadableLibrary(execute);
+  await seedLibraryItem(execute, destination);
+  await seedLibraryItem(execute, { ...destination, generationId: STAGED, id: "00000000-0000-4000-8000-000000000061",
+    sk: libraryBookshelfKey(STAGED, "00000000-0000-4000-8000-000000000061") });
+
+  // Default shelf protection skips shelf/book queries.
+  const beforeDefault = calls.length;
+  await assert.rejects(deleteShelfCommand(library, owner, SHELF),
+    { code: "DEFAULT_BOOKSHELF_PROTECTED", message: "The default bookshelf is protected." });
+  assert.equal(calls.slice(beforeDefault).filter(x => x.operation === "Query").length, 0);
+
+  // Stale entity revision on default shelf reports STALE_ENTITY_REVISION before DEFAULT_BOOKSHELF_PROTECTED.
+  await assert.rejects(deleteShelfCommand(library, owner, SHELF, { expectedGeneration: SOURCE, expectedEntityRevision: 1 }),
+    { code: "STALE_ENTITY_REVISION" });
+
+  // Stale generation and stale entity revision on non-default shelf.
+  await assert.rejects(deleteShelfCommand(library, owner, DESTINATION, { expectedGeneration: STAGED, expectedEntityRevision: 0 }),
+    { code: "STALE_GENERATION" });
+  await assert.rejects(deleteShelfCommand(library, owner, DESTINATION, { expectedGeneration: SOURCE, expectedEntityRevision: 2 }),
+    { code: "STALE_ENTITY_REVISION" });
+
+  // Inactive-generation, absent, and cross-owner (including ADMIN) targets are indistinguishable 404.
+  for (const id of ["00000000-0000-4000-8000-000000000061", "00000000-0000-4000-8000-000000000062"]) {
+    await assert.rejects(deleteShelfCommand(library, owner, id), { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  }
+  await withPrincipal(async other => {
+    await assert.rejects(deleteShelfCommand(library, other, DESTINATION), { code: "RESOURCE_NOT_FOUND", message: "Resource not found." });
+  }, { userId: OTHER, role: "ADMIN" });
+
+  // Defense-in-depth: repository refuses deleting the default shelf at the DynamoDB condition boundary.
+  const request = identifyIdempotentRequest(owner, {
+    operationType: "bookshelf.delete", idempotencyKey: "direct-default-guard", targetId: SHELF,
+    content: null, preconditions: deleteShelfInput,
+  });
+  const { claimId } = await library.claimIdempotency(request);
+  await assert.rejects(library.commitBookshelfDeletion(owner, {
+    sourceGeneration: SOURCE, sourceLibraryRevision: 4, deletedBookshelfId: SHELF,
+    destinationBookshelfId: DESTINATION, expectedEntityRevision: 0, reassignments: [],
+    idempotency: { request, claimId },
+  }), PersistenceConflictError);
+  assert.deepEqual(await library.getBookshelf(owner, SOURCE, SHELF), defaultShelf);
+}));
+
+test("Bookshelf DELETE atomically handles 0, 1 (with legacy pages), and 96 Books and rejects 97+ with zero partial writes", () => withPrincipal(async owner => {
+  const bound = LIBRARY_LIMITS.inPlaceShelfReassignments;
+  for (const count of [0, 1, bound, bound + 1]) {
+    const { execute, calls, items } = createMemoryPort();
+    await seedReadableLibrary(execute);
+    await seedLibraryItem(execute, destination);
+    const affectedIds = [];
+    for (let index = 0; index < count; index++) {
+      const id = "31000000-0000-4000-8000-" + String(index).padStart(12, "0");
+      affectedIds.push(id);
+      await seedLibraryItem(execute, {
+        ...readableBook,
+        id,
+        sk: libraryBookKey(SOURCE, id),
+        bookshelfId: DESTINATION,
+        entityRevision: 2,
+        ...(count === 1 ? { pages: 290.5, progress: 10.25 } : {}),
+      });
+    }
+    const library = createLibraryRepository({ tableName: TABLE, execute, now: () => new Date(CLOCK) });
+    const before = structuredClone(items);
+    const beforeCalls = calls.length;
+
+    if (count > bound) {
+      await assert.rejects(deleteShelfCommand(library, owner),
+        { code: "STRUCTURAL_OPERATION_UNAVAILABLE", message: "This change requires asynchronous processing that is not available yet." });
+      assert.deepEqual(items, before);
+      assert.ok(!calls.slice(beforeCalls).some(x => x.operation === "PutItem" || x.operation === "TransactWriteItems"));
+      continue;
+    }
+
+    const result = await deleteShelfCommand(library, owner);
+    assert.deepEqual(result, {
+      library: { generationId: SOURCE, libraryRevision: 5 },
+      deletedBookshelfId: DESTINATION,
+      destinationBookshelfId: SHELF,
+      reassignedBookCount: count,
+    });
+    const [{ input: { TransactItems } }] = calls.filter(x => x.operation === "TransactWriteItems");
+    assert.equal(TransactItems.length, 3 + count);
+    assert.ok(TransactItems.length <= 100);
+    assert.equal(TransactItems[2].Delete.ConditionExpression.includes("#isDefault = :isDefault"), true);
+    assert.equal(await library.getBookshelf(owner, SOURCE, DESTINATION), undefined);
+    assert.deepEqual(await library.getBookshelf(owner, SOURCE, SHELF), defaultShelf);
+    assert.deepEqual(await library.getBook(owner, SOURCE, BOOK), readableBook);
+    assert.equal((await library.getControl(owner)).libraryRevision, 5);
+    for (const id of affectedIds) {
+      const moved = await library.getBook(owner, SOURCE, id);
+      assert.equal(moved.bookshelfId, SHELF);
+      assert.equal(moved.entityRevision, 3);
+      assert.equal(moved.updatedAt, CLOCK);
+      assert.equal(Object.hasOwn(moved, "bookIds"), false);
+      if (count === 1) {
+        assert.equal(moved.pages, 290.5);
+        assert.equal(moved.progress, 10.25);
+      }
+    }
+    // Matching replay returns exact original BookshelfDeletion without writing.
+    const callsBeforeReplay = calls.length;
+    assert.deepEqual(await deleteShelfCommand(library, owner), result);
+    assert.deepEqual(calls.slice(callsBeforeReplay).map(x => x.operation), ["GetItem"]);
+    // Mismatched preconditions on same key return IDEMPOTENCY_CONFLICT.
+    await assert.rejects(deleteShelfCommand(library, owner, DESTINATION, { expectedGeneration: SOURCE, expectedEntityRevision: 1 }),
+      { code: "IDEMPOTENCY_CONFLICT" });
+  }
+}));
+
+test("Bookshelf DELETE rolls back completely and settles definite failure on concurrent mutations and over-threshold race", () => withPrincipal(async owner => {
+  for (const conflict of ["book-edit", "shelf-rename", "shelf-gone", "over-threshold", "fence"]) {
+    const memory = createMemoryPort();
+    await seedReadableLibrary(memory.execute);
+    await seedLibraryItem(memory.execute, destination);
+    const affectedCount = conflict === "over-threshold" ? LIBRARY_LIMITS.inPlaceShelfReassignments : 1;
+    const affectedIds = [];
+    for (let index = 0; index < affectedCount; index++) {
+      const id = "32000000-0000-4000-8000-" + String(index).padStart(12, "0");
+      affectedIds.push(id);
+      await seedLibraryItem(memory.execute, { ...readableBook, id, sk: libraryBookKey(SOURCE, id), bookshelfId: DESTINATION, entityRevision: 0 });
+    }
+    const writer = createLibraryRepository({ tableName: TABLE, execute: memory.execute, now: () => new Date(CLOCK) });
+    let injected = false;
+    const library = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(operation, input) {
+      if (operation === "TransactWriteItems" && !injected) {
+        injected = true;
+        if (conflict === "book-edit") {
+          await updateBook({ library: writer, principal: owner, bookId: affectedIds[0], at: CLOCK,
+            input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, title: "Concurrent Book Edit" } });
+        } else if (conflict === "shelf-rename") {
+          await renameBookshelf({ library: writer, principal: owner, bookshelfId: DESTINATION, at: CLOCK,
+            input: { expectedGeneration: SOURCE, expectedEntityRevision: 0, name: "Renamed Before Delete" } });
+        } else if (conflict === "shelf-gone") {
+          await deleteShelfCommand(writer, owner, DESTINATION, deleteShelfInput, "other-delete-key");
+        } else if (conflict === "over-threshold") {
+          await createBook({ library: writer, principal: owner, idempotencyKey: "book-97", at: CLOCK,
+            input: { ...createInput, bookshelfId: DESTINATION } });
+        } else {
+          await writer.acquireWriterFence(owner, source);
+        }
+      }
+      return memory.execute(operation, input);
+    } });
+
+    const expectedCode = conflict === "book-edit" ? "STALE_LIBRARY_REVISION"
+      : conflict === "shelf-rename" ? "STALE_ENTITY_REVISION"
+        : conflict === "shelf-gone" ? "RESOURCE_NOT_FOUND"
+          : conflict === "over-threshold" ? "STRUCTURAL_OPERATION_UNAVAILABLE" : "LIBRARY_BUSY";
+    await assert.rejects(deleteShelfCommand(library, owner), { code: expectedCode });
+    if (conflict !== "shelf-gone") {
+      // Zero partial reassignments or deletion occurred.
+      assert.ok(await writer.getBookshelf(owner, SOURCE, DESTINATION));
+      for (const id of affectedIds) {
+        assert.equal((await writer.getBook(owner, SOURCE, id)).bookshelfId, DESTINATION);
+      }
+    }
+    // Failed receipt replays deterministically with a single GetItem.
+    const callsBeforeReplay = memory.calls.length;
+    await assert.rejects(deleteShelfCommand(library, owner), { code: expectedCode });
+    assert.deepEqual(memory.calls.slice(callsBeforeReplay).map(x => x.operation), ["GetItem"]);
+  }
+}));
+
+test("Bookshelf DELETE handles in-progress retry, lost commit response, uncertain write, and 2000-Book trailing cursor", () => withPrincipal(async owner => {
+  // In-progress retry while live claim is open + lost response recovery.
+  const lostMemory = createMemoryPort();
+  await seedReadableLibrary(lostMemory.execute);
+  await seedLibraryItem(lostMemory.execute, destination);
+  const second = createLibraryRepository({ tableName: TABLE, execute: lostMemory.execute, now: () => new Date(CLOCK) });
+  const lostErr = new Error("response lost after commit");
+  const first = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(op, input) {
+    if (op === "TransactWriteItems") {
+      assert.deepEqual(await deleteShelfCommand(second, owner), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+      const res = await lostMemory.execute(op, input);
+      throw lostErr;
+    }
+    return lostMemory.execute(op, input);
+  } });
+  const recovered = await deleteShelfCommand(first, owner);
+  assert.deepEqual(recovered, {
+    library: { generationId: SOURCE, libraryRevision: 5 },
+    deletedBookshelfId: DESTINATION,
+    destinationBookshelfId: SHELF,
+    reassignedBookCount: 0,
+  });
+  assert.deepEqual(await deleteShelfCommand(second, owner), recovered);
+
+  // Uncertain write preserves IN_PROGRESS claim.
+  const timeoutMemory = createMemoryPort();
+  await seedReadableLibrary(timeoutMemory.execute);
+  await seedLibraryItem(timeoutMemory.execute, destination);
+  const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+  const timeoutLib = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), execute(op, input) {
+    if (op === "TransactWriteItems") throw timeout;
+    return timeoutMemory.execute(op, input);
+  } });
+  await assert.rejects(deleteShelfCommand(timeoutLib, owner), err => err === timeout);
+  assert.deepEqual(await deleteShelfCommand(timeoutLib, owner), { outcome: "IN_PROGRESS", retryAfterSeconds: 1 });
+
+  // Exactly 2000 total Books with DynamoDB exact-Limit trailing cursor succeeds; 2001 total Books fails closed.
+  const maxMemory = createMemoryPort();
+  await seedLibraryItem(maxMemory.execute);
+  await seedLibraryItem(maxMemory.execute, defaultShelf);
+  await seedLibraryItem(maxMemory.execute, destination);
+  for (let index = 0; index < LIBRARY_LIMITS.books; index++) {
+    const id = "33000000-0000-4000-8000-" + String(index).padStart(12, "0");
+    await seedLibraryItem(maxMemory.execute, {
+      ...readableBook, id, sk: libraryBookKey(SOURCE, id),
+      bookshelfId: index === 0 ? DESTINATION : SHELF, entityRevision: 0,
+    });
+  }
+  const trailingLib = createLibraryRepository({ tableName: TABLE, now: () => new Date(CLOCK), async execute(op, input) {
+    const res = await maxMemory.execute(op, input);
+    if (op === "Query" && !res.LastEvaluatedKey && res.Items?.length === input.Limit && res.Items.length > 0) {
+      const last = res.Items.at(-1);
+      return { ...res, LastEvaluatedKey: { pk: last.pk, sk: last.sk } };
+    }
+    return res;
+  } });
+  const okAt2000 = await deleteShelfCommand(trailingLib, owner, DESTINATION, deleteShelfInput, "max-2000-ok");
+  assert.equal(okAt2000.reassignedBookCount, 1);
+
+  // Re-add a non-default shelf + 2001st Book and verify fail-closed LIBRARY_LIMIT_REACHED.
+  const extraShelfId = "00000000-0000-4000-8000-000000000077";
+  await seedLibraryItem(maxMemory.execute, { ...destination, id: extraShelfId, sk: libraryBookshelfKey(SOURCE, extraShelfId), name: "Overflow" });
+  const book2001Id = "33000000-0000-4000-8000-000000002000";
+  await seedLibraryItem(maxMemory.execute, { ...readableBook, id: book2001Id, sk: libraryBookKey(SOURCE, book2001Id), bookshelfId: SHELF });
+  await assert.rejects(deleteShelfCommand(trailingLib, owner, extraShelfId, deleteShelfInput, "over-2000-fail"),
     { code: "LIBRARY_LIMIT_REACHED" });
 }));

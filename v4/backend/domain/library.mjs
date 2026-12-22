@@ -111,6 +111,40 @@ export function applyBookshelfRename(current, name, at) {
   return revise(current, at, { name: bookshelfName(name) });
 }
 
+export function readBookshelfDeletion(id, input) {
+  validateLibraryResourceId(id, "bookshelf ID");
+  const { expectedGeneration, expectedEntityRevision } = readLibraryCommand(input, MODIFY);
+  validateLibraryGenerationId(expectedGeneration);
+  assertLibraryRevision(expectedEntityRevision);
+  return Object.freeze({ id, expectedGeneration, expectedEntityRevision });
+}
+
+export function planInPlaceBookshelfDeletion({ bookshelf, defaultBookshelf, affectedBooks, at }) {
+  assertLibraryTimestamp(at);
+  if (bookshelf.isDefault) fail("DEFAULT_PROTECTED", "The default bookshelf cannot be renamed or deleted.");
+  if (!defaultBookshelf?.isDefault || defaultBookshelf.id === bookshelf.id) {
+    fail("INVALID_DEFAULT", "The library must have exactly one default bookshelf.");
+  }
+  if (affectedBooks.length > LIBRARY_LIMITS.inPlaceShelfReassignments) {
+    return Object.freeze({
+      requiresGeneration: true,
+      affectedBookCount: affectedBooks.length,
+      destinationBookshelfId: defaultBookshelf.id,
+    });
+  }
+  const reassignments = affectedBooks.map((book) => {
+    if (book.bookshelfId !== bookshelf.id) fail("INVALID_FIELDS", "Affected Book does not belong to the deleted bookshelf.", "bookshelfId");
+    const updated = validateBookRecord(revise(book, at, { bookshelfId: defaultBookshelf.id }));
+    return Object.freeze({ expectedEntityRevision: book.entityRevision, book: updated });
+  });
+  return Object.freeze({
+    requiresGeneration: false,
+    affectedBookCount: reassignments.length,
+    destinationBookshelfId: defaultBookshelf.id,
+    reassignments: Object.freeze(reassignments),
+  });
+}
+
 // Build rules for one authoritative owner/generation snapshot. Commands produce immutable candidates.
 // A later persistence caller must still apply CONTROL and entity preconditions atomically.
 export function createLibraryDomain({ activeGeneration, books, bookshelves, at = new Date().toISOString() }) {

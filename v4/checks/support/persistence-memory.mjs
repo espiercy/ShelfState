@@ -11,6 +11,11 @@ export function createMemoryPort() {
       && item.entityRevision === values[":entityRevision"];
   }
 
+  function matchesEntityDelete(item, values) {
+    return matchesEntityRevision(item, values)
+      && (!Object.hasOwn(values, ":isDefault") || item.isDefault === values[":isDefault"]);
+  }
+
   function libraryPutAllowed(put, item) {
     const values = put.ExpressionAttributeValues;
     if (put.ConditionExpression === "attribute_not_exists(#pk)") return item === undefined;
@@ -81,6 +86,9 @@ export function createMemoryPort() {
       };
     }
     if (operation === "TransactWriteItems") {
+      if (input.TransactItems.length > 100) {
+        throw Object.assign(new Error("Transaction exceeds DynamoDB 100-item limit."), { name: "ValidationException" });
+      }
       const [first, second] = input.TransactItems;
       if (second?.Update?.UpdateExpression === "SET #readyAt = if_not_exists(#readyAt, :now)") {
         const check = first.ConditionCheck;
@@ -109,20 +117,28 @@ export function createMemoryPort() {
       if (update?.UpdateExpression === "SET #revision = #revision + :one REMOVE #fence") {
         const { TableName, Key, ExpressionAttributeValues: values } = update;
         const control = items.get(compoundKey(TableName, Key.pk, Key.sk));
-        const { Put: put, Delete: remove } = input.TransactItems.at(-1);
-        const { pk, sk } = put?.Item ?? remove.Key;
-        const entityKey = compoundKey((put ?? remove).TableName, pk, sk);
-        const entity = items.get(entityKey);
-        const allowed = [matchesLibraryControl(control, values) && fenceAvailable(control, values[":now"]),
-          put ? libraryPutAllowed(put, entity) : matchesEntityRevision(entity, remove.ExpressionAttributeValues)];
         const settlement = first.Put;
         const settlementKey = settlement && compoundKey(settlement.TableName, settlement.Item.pk, settlement.Item.sk);
-        if (settlement) allowed.unshift(libraryPutAllowed(settlement, items.get(settlementKey)));
+        const entityOps = input.TransactItems.slice(settlement ? 2 : 1);
+        const resolved = entityOps.map(({ Put: put, Delete: remove }) => {
+          const { pk, sk } = put?.Item ?? remove.Key;
+          const entityKey = compoundKey((put ?? remove).TableName, pk, sk);
+          const entity = items.get(entityKey);
+          const ok = put ? libraryPutAllowed(put, entity) : matchesEntityDelete(entity, remove.ExpressionAttributeValues);
+          return { put, remove, entityKey, ok };
+        });
+        const allowed = [
+          ...(settlement ? [libraryPutAllowed(settlement, items.get(settlementKey))] : []),
+          matchesLibraryControl(control, values) && fenceAvailable(control, values[":now"]),
+          ...resolved.map(entry => entry.ok),
+        ];
         checkTransaction(allowed);
         control.libraryRevision += values[":one"];
         delete control.activeOperation;
-        if (put) items.set(entityKey, structuredClone(put.Item));
-        else items.delete(entityKey);
+        for (const { put, entityKey } of resolved) {
+          if (put) items.set(entityKey, structuredClone(put.Item));
+          else items.delete(entityKey);
+        }
         if (settlement) items.set(settlementKey, structuredClone(settlement.Item));
         return {};
       }

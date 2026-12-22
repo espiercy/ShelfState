@@ -163,7 +163,10 @@ test("settlement stores only a bounded result reference or a predefined terminal
   const claim = createIdempotencyClaim(request, AT);
   for (const result of [
     { kind: "OPERATION", operationId: OPERATION }, NO_CONTENT, { kind: "ERROR", code: "STALE_LIBRARY_REVISION" },
+    { kind: "ERROR", code: "STRUCTURAL_OPERATION_UNAVAILABLE" },
     { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 5, createdAt: AT },
+    { kind: "BOOKSHELF_DELETED", deletedBookshelfId: TARGET, destinationBookshelfId: OTHER,
+      reassignedBookCount: 96, generationId: SOURCE, libraryRevision: 5 },
   ]) {
     const record = settleIdempotencyClaim(request, claim, claim.claimId, result, SETTLED);
     assert.deepEqual(inspectIdempotency(request, record, SETTLED), { outcome: "REPLAY", result });
@@ -179,6 +182,14 @@ test("settlement stores only a bounded result reference or a predefined terminal
     { kind: "RESOURCE", statusCode: 503, resourceId: TARGET },
     { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 0, createdAt: AT },
     { kind: "BOOKSHELF_CREATED", resourceId: TARGET, generationId: SOURCE, libraryRevision: 1, createdAt: AT, name: "Leaked" },
+    { kind: "BOOKSHELF_DELETED", deletedBookshelfId: TARGET, destinationBookshelfId: TARGET,
+      reassignedBookCount: 0, generationId: SOURCE, libraryRevision: 5 },
+    { kind: "BOOKSHELF_DELETED", deletedBookshelfId: TARGET, destinationBookshelfId: OTHER,
+      reassignedBookCount: 97, generationId: SOURCE, libraryRevision: 5 },
+    { kind: "BOOKSHELF_DELETED", deletedBookshelfId: TARGET, destinationBookshelfId: OTHER,
+      reassignedBookCount: -1, generationId: SOURCE, libraryRevision: 5 },
+    { kind: "BOOKSHELF_DELETED", deletedBookshelfId: TARGET, destinationBookshelfId: OTHER,
+      reassignedBookCount: 1, generationId: SOURCE, libraryRevision: 0 },
     { kind: "NO_CONTENT", headers: { "Set-Cookie": "synthetic" } },
     { kind: "ERROR", code: "STALE_LIBRARY_REVISION", message: "Upstream exception and trace" },
     { kind: "ERROR", code: "SERVICE_UNAVAILABLE" },

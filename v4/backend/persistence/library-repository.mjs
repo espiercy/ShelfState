@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isAuthenticatedPrincipal } from "../auth/application-session.mjs";
 import {
-  BOOK_CREATE_OPERATION, BOOKSHELF_CREATE_OPERATION, createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
+  BOOK_CREATE_OPERATION, BOOKSHELF_CREATE_OPERATION, BOOKSHELF_DELETE_OPERATION,
+  createIdempotencyClaim, idempotencyRequestKey, inspectIdempotency, settleIdempotencyClaim,
 } from "../domain/idempotency.mjs";
 import { createDefaultBookshelf } from "../domain/library.mjs";
 import { LIBRARY_LIMITS, validateBookRecord, validateBookshelfRecord } from "../domain/library-schema.mjs";
@@ -30,6 +31,7 @@ export const SYNTHETIC_IDEMPOTENCY_OPERATION = "idempotency.proof";
 const SYNTHETIC_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${SYNTHETIC_IDEMPOTENCY_OPERATION}#`;
 const BOOK_CREATE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOK_CREATE_OPERATION}#`;
 const BOOKSHELF_CREATE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOKSHELF_CREATE_OPERATION}#`;
+const BOOKSHELF_DELETE_IDEMPOTENCY_PREFIX = `IDEMPOTENCY#${BOOKSHELF_DELETE_OPERATION}#`;
 
 export class LibraryReadError extends Error {
   constructor(code) {
@@ -476,6 +478,7 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         const { request, claimId } = idempotency;
         const key = idempotencyRequestKey(request);
         if (key.pk !== pk || key.sk.startsWith(SYNTHETIC_IDEMPOTENCY_PREFIX)
+          || key.sk.startsWith(BOOKSHELF_DELETE_IDEMPOTENCY_PREFIX)
           || key.sk.startsWith(BOOK_CREATE_IDEMPOTENCY_PREFIX) !== creatingBook
           || key.sk.startsWith(BOOKSHELF_CREATE_IDEMPOTENCY_PREFIX) !== creatingBookshelf) {
           throw new TypeError("Invalid ordinary Library idempotency scope.");
@@ -491,6 +494,79 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         throw error;
       }
       return result;
+    },
+
+    async commitBookshelfDeletion(principal, {
+      sourceGeneration, sourceLibraryRevision, deletedBookshelfId, destinationBookshelfId,
+      expectedEntityRevision, reassignments, idempotency,
+    }) {
+      const pk = ownerPartition(principal);
+      assertLibraryRevision(sourceLibraryRevision);
+      assertLibraryRevision(sourceLibraryRevision + 1);
+      validateLibraryGenerationId(sourceGeneration);
+      validateLibraryResourceId(deletedBookshelfId, "deleted bookshelf ID");
+      validateLibraryResourceId(destinationBookshelfId, "destination bookshelf ID");
+      if (deletedBookshelfId === destinationBookshelfId) {
+        throw new TypeError("Deleted and destination bookshelves must be distinct.");
+      }
+      assertLibraryRevision(expectedEntityRevision);
+      if (!Array.isArray(reassignments) || reassignments.length > LIBRARY_LIMITS.inPlaceShelfReassignments) {
+        throw new TypeError("Bounded Bookshelf deletion exceeds in-place reassignment limit.");
+      }
+      if (!idempotency) throw new TypeError("Bookshelf deletion requires an idempotency claim.");
+      const { request, claimId } = idempotency;
+      const key = idempotencyRequestKey(request);
+      if (key.pk !== pk || !key.sk.startsWith(BOOKSHELF_DELETE_IDEMPOTENCY_PREFIX)) {
+        throw new TypeError("Invalid Bookshelf deletion idempotency scope.");
+      }
+
+      const seenBooks = new Set();
+      const validated = reassignments.map(({ expectedEntityRevision: bookRevision, item }) => {
+        assertLibraryRevision(bookRevision);
+        const book = parseLibraryGenerationItem(item, pk, sourceGeneration);
+        if (book.itemType !== LIBRARY_ITEM_TYPES.BOOK || book.bookshelfId !== destinationBookshelfId
+          || book.entityRevision !== bookRevision + 1 || seenBooks.has(book.id)) {
+          throw new TypeError("Invalid Book reassignment in Bookshelf deletion.");
+        }
+        seenBooks.add(book.id);
+        return { bookRevision, book };
+      });
+
+      const result = Object.freeze({
+        kind: "BOOKSHELF_DELETED",
+        deletedBookshelfId,
+        destinationBookshelfId,
+        reassignedBookCount: validated.length,
+        generationId: sourceGeneration,
+        libraryRevision: sourceLibraryRevision + 1,
+      });
+
+      const buildWrites = at => {
+        assertLibraryTimestamp(at);
+        const control = availableFenceCondition(tableName, pk, { sourceGeneration, sourceLibraryRevision }, at);
+        const shelfCondition = ordinaryEntityCondition(LIBRARY_ITEM_TYPES.BOOKSHELF, expectedEntityRevision);
+        return [
+          { Update: {
+            ...control,
+            UpdateExpression: "SET #revision = #revision + :one REMOVE #fence",
+            ExpressionAttributeValues: { ...control.ExpressionAttributeValues, ":one": 1 },
+          } },
+          { Delete: {
+            TableName: tableName,
+            Key: { pk, sk: libraryBookshelfKey(sourceGeneration, deletedBookshelfId) },
+            ConditionExpression: shelfCondition.ConditionExpression + " AND #isDefault = :isDefault",
+            ExpressionAttributeNames: { ...shelfCondition.ExpressionAttributeNames, "#isDefault": "isDefault" },
+            ExpressionAttributeValues: { ...shelfCondition.ExpressionAttributeValues, ":isDefault": false },
+          } },
+          ...validated.map(({ bookRevision, book }) => ({ Put: {
+            TableName: tableName,
+            Item: book,
+            ...ordinaryEntityCondition(LIBRARY_ITEM_TYPES.BOOK, bookRevision),
+          } })),
+        ];
+      };
+
+      return settleIdempotency(request, claimId, result.kind, (_pk, at) => ({ result, writes: buildWrites(at) }));
     },
 
     async initializeLibrary(principal) {
@@ -626,6 +702,52 @@ export function createLibraryRepository({ execute, tableName, now = () => new Da
         const bookshelf = await getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
         if (bookshelf === undefined || bookshelf.isDefault) return { bookshelf };
         return { bookshelf, bookshelves: await readActiveBookshelves(pk, generationId, { failOverLimit: true }) };
+      });
+      return { library, ...result };
+    },
+
+    async readBookshelfDeletionContext(principal, { bookshelfId, expectedGeneration, expectedEntityRevision }) {
+      const pk = ownerPartition(principal);
+      validateLibraryResourceId(bookshelfId, "bookshelf ID");
+      assertLibraryRevision(expectedEntityRevision);
+      const { library, result } = await readCoherently(pk, undefined, async generationId => {
+        if (generationId !== expectedGeneration) throw new LibraryReadError("STALE_GENERATION");
+        const bookshelf = await getGenerationItem(principal, generationId, libraryBookshelfKey(generationId, bookshelfId));
+        if (bookshelf === undefined || bookshelf.entityRevision !== expectedEntityRevision || bookshelf.isDefault) {
+          return { bookshelf };
+        }
+        const bookshelves = await readActiveBookshelves(pk, generationId, { failOverLimit: true });
+        const defaults = bookshelves.filter(shelf => shelf.isDefault);
+        if (defaults.length !== 1 || defaults[0].id === bookshelf.id) {
+          throw new TypeError("Active library must have exactly one default bookshelf.");
+        }
+        const defaultBookshelf = defaults[0];
+        const prefix = libraryBookPrefix(generationId);
+        const maxBooks = LIBRARY_LIMITS.books + 1;
+        const affectedBooks = [];
+        let totalBooks = 0;
+        let overThreshold = false;
+        let after;
+        do {
+          const limit = Math.min(PAGE_SIZE, maxBooks - totalBooks);
+          const { page, next } = await queryGenerationPage(pk, generationId, prefix, limit, after);
+          if (page.length === 0 && next !== undefined) throw new TypeError("Book pagination did not advance.");
+          totalBooks += page.length;
+          for (const book of page) {
+            if (book.bookshelfId === bookshelf.id) {
+              affectedBooks.push(book);
+              if (affectedBooks.length > LIBRARY_LIMITS.inPlaceShelfReassignments) {
+                overThreshold = true;
+                break;
+              }
+            }
+          }
+          after = next;
+        } while (!overThreshold && after !== undefined && totalBooks < maxBooks);
+        if (!overThreshold && totalBooks > LIBRARY_LIMITS.books) {
+          throw new LibraryReadError("LIBRARY_LIMIT_REACHED");
+        }
+        return { bookshelf, defaultBookshelf, affectedBooks: Object.freeze(affectedBooks), overThreshold };
       });
       return { library, ...result };
     },

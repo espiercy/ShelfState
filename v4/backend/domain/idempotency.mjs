@@ -4,6 +4,7 @@ import {
   assertLibraryTimestamp, LIBRARY_ITEM_TYPES, libraryIdempotencyKey, libraryOperationKey, libraryPartitionKey,
   assertLibraryRevision, validateLibraryGenerationId, validateLibraryResourceId,
 } from "../../contracts/library-persistence.mjs";
+import { LIBRARY_LIMITS } from "./library-schema.mjs";
 
 const RECORD_VERSION = 1;
 const FINGERPRINT_VERSION = 1;
@@ -16,6 +17,7 @@ const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const principalForRequest = new WeakMap();
 export const BOOK_CREATE_OPERATION = "book.create";
 export const BOOKSHELF_CREATE_OPERATION = "bookshelf.create";
+export const BOOKSHELF_DELETE_OPERATION = "bookshelf.delete";
 
 const REQUEST_FIELDS = ["operationType", "idempotencyKey", "targetId", "content", "preconditions"];
 const CLAIM_FIELDS = ["pk", "sk", "itemType", "contractVersion", "fingerprintVersion", "fingerprint", "claimId",
@@ -24,7 +26,7 @@ const TERMINAL_FIELDS = [...CLAIM_FIELDS, "settledAt", "result"];
 const TERMINAL_ERROR_CODES = new Set([
   "INVALID_REQUEST", "RESOURCE_NOT_FOUND", "STALE_GENERATION", "STALE_ENTITY_REVISION", "STALE_LIBRARY_REVISION",
   "BOOKSHELF_NAME_CONFLICT", "DEFAULT_BOOKSHELF_PROTECTED", "ACCOUNT_STATE_CONFLICT", "REGISTRATION_CLOSED",
-  "LIBRARY_BUSY", "LIBRARY_LIMIT_REACHED", "LIBRARY_UPDATE_REQUIRED",
+  "LIBRARY_BUSY", "LIBRARY_LIMIT_REACHED", "LIBRARY_UPDATE_REQUIRED", "STRUCTURAL_OPERATION_UNAVAILABLE",
 ]);
 
 function isPlainObject(value) {
@@ -150,6 +152,21 @@ function validatedResult(result) {
       assertLibraryRevision(result.libraryRevision);
       if (result.libraryRevision === 0) throw new TypeError("Invalid entity creation result revision.");
       assertLibraryTimestamp(result.createdAt);
+      break;
+    case "BOOKSHELF_DELETED":
+      expectFields(result, ["kind", "deletedBookshelfId", "destinationBookshelfId", "reassignedBookCount", "generationId", "libraryRevision"]);
+      validateLibraryResourceId(result.deletedBookshelfId, "deleted bookshelf ID");
+      validateLibraryResourceId(result.destinationBookshelfId, "destination bookshelf ID");
+      if (result.deletedBookshelfId === result.destinationBookshelfId) {
+        throw new TypeError("Deleted and destination bookshelves must be distinct.");
+      }
+      if (!Number.isSafeInteger(result.reassignedBookCount) || result.reassignedBookCount < 0
+        || result.reassignedBookCount > LIBRARY_LIMITS.inPlaceShelfReassignments) {
+        throw new TypeError("Invalid Bookshelf deletion reassignment count.");
+      }
+      validateLibraryGenerationId(result.generationId);
+      assertLibraryRevision(result.libraryRevision);
+      if (result.libraryRevision === 0) throw new TypeError("Invalid Bookshelf deletion result revision.");
       break;
     case "OPERATION":
       expectFields(result, ["kind", "operationId"]);

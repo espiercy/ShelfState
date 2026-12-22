@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyBookshelfRename, assertBookshelfCreationCapacity, createBookshelfRecord, createDefaultBookshelf,
-  createLibraryDomain, readBookshelfCreation, readBookshelfRename,
+  createLibraryDomain, planInPlaceBookshelfDeletion, readBookshelfCreation, readBookshelfDeletion, readBookshelfRename,
 } from "../backend/domain/library.mjs";
 import {
   LIBRARY_LIMITS, bookshelfNameKey, decodeLibraryCommandJson, normalizeLegacyBook, validateBookRecord,
@@ -144,6 +144,31 @@ test("stateless bookshelf command helpers enforce bounds, trimming, default prot
   assert.equal(renamed.updatedAt, later);
   assert.throws(() => applyBookshelfRename({ ...otherShelf, entityRevision: Number.MAX_SAFE_INTEGER }, "Renamed", later),
     { code: "LIMIT_EXCEEDED" });
+
+  // Stateless structural bookshelf deletion helpers.
+  assert.deepEqual(readBookshelfDeletion(otherShelf.id, revision), { id: otherShelf.id, ...revision });
+  assert.throws(() => readBookshelfDeletion(otherShelf.id, { ...revision, destinationBookshelfId: defaultShelf.id }),
+    { code: "INVALID_FIELDS" });
+  assert.throws(() => planInPlaceBookshelfDeletion({ bookshelf: defaultShelf, defaultBookshelf: defaultShelf, affectedBooks: [], at: later }),
+    { code: "DEFAULT_PROTECTED" });
+  const legacyBook = { ...book, pages: 290.5, progress: 10.25 };
+  const singlePlan = planInPlaceBookshelfDeletion({
+    bookshelf: otherShelf, defaultBookshelf: defaultShelf, affectedBooks: [legacyBook], at: later,
+  });
+  assert.equal(singlePlan.requiresGeneration, false);
+  assert.equal(singlePlan.affectedBookCount, 1);
+  assert.equal(singlePlan.destinationBookshelfId, defaultShelf.id);
+  assert.equal(singlePlan.reassignments[0].book.bookshelfId, defaultShelf.id);
+  assert.equal(singlePlan.reassignments[0].book.pages, 290.5);
+  assert.equal(singlePlan.reassignments[0].book.entityRevision, 4);
+  const over = Array.from({ length: LIBRARY_LIMITS.inPlaceShelfReassignments + 1 }, (_, i) => ({ ...book, id: id(200 + i) }));
+  const overPlan = planInPlaceBookshelfDeletion({ bookshelf: otherShelf, defaultBookshelf: defaultShelf, affectedBooks: over, at: later });
+  assert.equal(overPlan.requiresGeneration, true);
+  assert.equal(overPlan.affectedBookCount, LIBRARY_LIMITS.inPlaceShelfReassignments + 1);
+  assert.throws(() => planInPlaceBookshelfDeletion({
+    bookshelf: otherShelf, defaultBookshelf: defaultShelf,
+    affectedBooks: [{ ...book, entityRevision: Number.MAX_SAFE_INTEGER }], at: later,
+  }), { code: "LIMIT_EXCEEDED" });
 });
 
 test("normalized names collide for creation, rename and library validation", () => {

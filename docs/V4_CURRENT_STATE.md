@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-21. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-22. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -26,15 +26,16 @@ Detailed package rules remain in
 | WP-017 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-017-final-human-acceptance). |
 | WP-018 | **Complete and accepted by the owner.** See the [combined real-DynamoDB acceptance record](#wp-018-final-human-acceptance). |
 | WP-019 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-019-final-human-acceptance). |
+| WP-020 | **Complete and accepted by the owner.** API and edge stacks reached `UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` is `Deployed`, authenticated `LibraryRuntimeRole` DynamoDB access, `LibraryCursorSecret` retrieval, cross-instance cursor-key continuity, CRUD/move/idempotency/conflict/isolation checks, and exact-key synthetic cleanup passed. See the [WP-020 deployment and live verification checkpoint](#wp-020-deployment-and-live-verification-checkpoint). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move). See the [deployment authority checkpoint](#wp-020-deployment-authority-checkpoint). |
-| Repository baseline | The Library infrastructure at `661dbea` and Library domain rules at `2df70cf` are accepted. The deployed identity baseline remains WP-012 development integration at `72eb1f4`. |
-| Development AWS | The Library persistence stack reached `CREATE_COMPLETE`. The API, Cognito, and edge stacks reached `UPDATE_COMPLETE`. The runtime AuthBoundary is v5. |
+| Active package | None active — [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move) is complete and accepted by the owner; next planned package is [WP-021 — Bookshelf CRUD and bounded structural delete](V4_IMPLEMENTATION_PLAN.md#wp-021--bookshelf-crud-and-bounded-structural-delete) (not started). See the [WP-020 deployment and live verification checkpoint](#wp-020-deployment-and-live-verification-checkpoint). |
+| Repository baseline | WP-020 local implementation accepted at `4b97e11`; temporary WP-020 API execution authority redesign committed at `69aeac8`. Library infrastructure (`661dbea`), Library domain rules (`2df70cf`), and WP-012 identity integration (`72eb1f4`) remain preserved. |
+| Development AWS | Library persistence stack `CREATE_COMPLETE`; API (`shelfstate-v4-dev-library-api`, WP-020), Cognito, and edge (`shelfstate-v4-dev-edge-delivery`, WP-020, CloudFront `E12TCUGJF32BOD` `Deployed`) stacks `UPDATE_COMPLETE`. `AuthBoundary` is v5; `ShelfStateV4DevLibraryBoundary` is attached to `shelfstate-v4-dev-library-api`; `LibraryCursorSecret` (`...-uJxBN0`) is retained. |
 
 ## WP-020 Book update and move checkpoint
 
@@ -145,6 +146,75 @@ blocking repository defects. Preflight must still verify effective permissions a
 Artifact publication, up to four Toolkit-only preparation transitions, and two unexecuted application change sets
 require explicit authority. API and edge execution and live Library runtime IAM and cursor-key verification remain
 separate decisions.
+
+## WP-020 deployment and live verification checkpoint
+
+Two earlier API deployment attempts rolled back cleanly to `UPDATE_ROLLBACK_COMPLETE` because the initial temporary
+West execution policy (`v20`, SHA-256 `a5245082...`) used a blanket `NotAction` deny that blocked AWS-managed KMS
+operations required during CloudFormation creation (`kms:GenerateDataKey` on `alias/aws/secretsmanager` in Attempt 1,
+and `kms:Decrypt` on `alias/aws/s3` for the staging ZIP in Attempt 2 under `6c3ec45` / `13c77cd2...`). The authority
+redesign committed at `69aeac8d26673885307f0f392f1537d26d2be038` replaced the blanket `NotAction` deny in
+`wp020ApiWestPolicy("execute", ...)` with targeted `WestEdge v15` service denies (`6,068/6,144` bytes, SHA-256
+`cc2910fdde8873b840204ed0898b98e24c708a775cc621b0f28aa392bc0bc7cf`), passing `152/152` authority checks, `491/491`
+`infra:test` checks (Node.js 24.13.0 / npm 11.6.2), and independent review. The unused Attempt 2 retained secret
+(`shelfstate-v4-dev-library-cursor-X95Zj8`) was force-deleted (`--force-delete-without-recovery`) and verified
+`ResourceNotFoundException` before Attempt 3.
+
+On 2026-12-22, Attempt 3 executed API change set `01debb64-9313-479a-8ce4-3dd99649591e` on
+`shelfstate-v4-dev-library-api` (template SHA-256 `922982087c920815e8408969ec38ea3e6c7c3cbe8254b43e1629480b902457be`,
+Library ZIP SHA-256 `e736d6d434146555320188c8a663a8a61fab2b0705337059bff2b5d84f80bab2`, S3 version
+`W1JlZKX2t0KykSgPqpUxloN59zIF2nS4`) using temporary West `v22` (`cc2910fd...`). The stack reached `UPDATE_COMPLETE`,
+creating all 20 planned additions: `LibraryFunction` (`shelfstate-v4-dev-library-api`, `Active`/`Successful`,
+`ReservedConcurrentExecutions: 2`), `LibraryRuntimeRole` with `ShelfStateV4DevLibraryBoundary`, retained
+`LibraryCursorSecret` (`arn:aws:secretsmanager:us-west-2:710058944513:secret:shelfstate-v4-dev-library-cursor-uJxBN0`,
+`AWSCURRENT`, default AWS-managed encryption), `LibraryLogGroup` (`/aws/lambda/shelfstate-v4-dev-library-api`, 7-day
+retention, `WARN` log level), `LibraryIntegration` (`eez1aj1`), seven Library routes (`vb371xm`, `1ofubcs`, `n7k8gkc`,
+`un0mclg`, `8gn8csh`, `sqqv4zq`, `3wqqw9b`), and seven invoke permissions. Existing `shelfstate-v4-dev-auth` and
+`shelfstate-v4-dev-health` functions, eight routes, two integrations (`ilww7o2`, `1v366jh`), and `$default` stage were
+verified unchanged. Direct API smoke passed, `v22` was retired, and steady `West v14` was restored.
+
+On 2026-12-22, retained edge change set `4f2d8825-789f-4033-9926-11aef0318422` (template SHA-256
+`51fd57420dd13a1f1e665863824fe835b7d367139cf87400126fc6cfb2afd7ef`) was validated and executed on
+`shelfstate-v4-dev-edge-delivery` using steady `West v14` + `WestEdge v15` and bounded west `CDKToolkit` OPEN
+(`3a5c6275-9278-433b-ab2f-ee0ddfb94291`) and CLOSE (`144a77d6-c343-4d7d-a380-31f1ca847f77`) transitions. The stack
+reached `UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` reached `Deployed` with only the three approved uncached
+`CacheBehaviors` (`/api/v1/library`, `/api/v1/books`, `/api/v1/books/*`) added and unrelated configuration preserved,
+and edge smoke on `https://dev.shelfstate.codecorax.com` passed (`/api/v1/health` `200`, `/api/v1/auth/session` `401`,
+`/api/v1/library` `401`, `/api/v1/books` `401`, all `Cache-Control: no-store` with CloudFront `Via`).
+
+The consolidated live WP-020 integration exercise ran against `https://dev.shelfstate.codecorax.com` and the direct API
+using isolated synthetic owners (`USER#` fixtures seeded in `identity-account` and `session-auth`, plus one synthetic
+non-default shelf for the move check). The initial run (`wp020-live-run2`) verified unauthenticated `401`, pre-init
+`409 LIBRARY_NOT_INITIALIZED`, Origin/CSRF `403`, and idempotent `PUT /api/v1/library` `204` before stopping on a
+driver response-shape assertion (`{ kind, resource }` wrapper on `GET /api/v1/library`); all 10 synthetic rows were
+cleaned up and verified absent. The targeted follow-up (`wp020-live-run3`) **PASSED** all 30 checks:
+
+- **Effective `LibraryRuntimeRole` DynamoDB access:** Confirmed authenticated reads/writes across
+  `shelfstate-v4-dev-session-auth`, `shelfstate-v4-dev-identity-account`, and `shelfstate-v4-dev-library` (pre-init
+  `409`, atomic `PUT /api/v1/library` `204` + idempotent repeat `204`, `GET /api/v1/library` `200` at revision `0`).
+- **Book CRUD, move, idempotency, conflicts, and isolation:** Confirmed `POST /api/v1/books` (`201`, server UUID,
+  `Location`, `libraryRevision` `0 -> 1`), matching `Idempotency-Key` replay (`201`, identical ID, no revision
+  advance), mismatched-payload replay (`409 IDEMPOTENCY_CONFLICT`), second Book creation (`libraryRevision: 2`),
+  `GET /api/v1/books/{bookId}` (`200` owner / `404 RESOURCE_NOT_FOUND` cross-owner), `PATCH /api/v1/books/{bookId}`
+  update + canonical `bookshelfId` move (`200`, `entityRevision 0 -> 1`, `libraryRevision 2 -> 3`, no `bookIds`),
+  foreign-shelf move rejection (`404`), stale `entityRevision` (`409 STALE_ENTITY_REVISION`), stale `generationId`
+  (`409 STALE_GENERATION`), and `DELETE /api/v1/books/{bookId}` (stale revision `409`, valid `204` advancing
+  `libraryRevision -> 4`, repeat/subsequent `GET` `404`).
+- **`LibraryCursorSecret` retrieval and cross-instance cursor-key continuity:** `GET /api/v1/books?limit=1` (`200`,
+  request `e639b348-de81-4caf-823f-fd0c538f45a1`) minted an encrypted `v1.` `nextCursor`. Concurrent `limit=1`
+  continuation pairs (`510f53bf-...` at `1076 ms` cold start and `5621402e-...` at `307 ms` warm) both returned `200`
+  with page 2. CloudTrail recorded two distinct `GetSecretValue` (`AWSCURRENT`) calls on `...-uJxBN0` from separate
+  `shelfstate-v4-dev-library-api` execution instances (`ae927904-dbc6-4756-986f-a36bbd7da000` at `21:18:49Z` and
+  `768a7f6b-8443-4eb9-be17-401ec08df38f` at `21:22:21Z`), and CloudWatch `AWS/Lambda` `ConcurrentExecutions` peaked at
+  `2.0` during `21:22Z`. Cross-owner cursor reuse returned `400 INVALID_CURSOR`, post-mutation cursor reuse returned
+  `409 STALE_LIBRARY_REVISION`, and `/aws/lambda/shelfstate-v4-dev-library-api` (`WARN` level) recorded `0` warning or
+  error log streams.
+- **Exact-key cleanup & authority closeout:** Exact-key conditional cleanup deleted all 14 synthetic rows (`10` Library,
+  `2` Session, `2` Account), and strongly consistent readbacks verified `0` remaining synthetic items across all three
+  tables. Both west and east caller windows are verified `CLOSED`; steady defaults remain `West v14` (`dfb03947...`),
+  `WestEdge v15` (`04047f69...`), and `East v6` (`58ecb589...`). No CMK or speculative infrastructure was introduced
+  (`LibraryCursorSecret` uses default AWS-managed encryption, ~`$0.40/month` secret storage plus usage-driven
+  API/Lambda/DynamoDB within the approved Personal model).
 
 ## WP-019 atomic library initialization checkpoint
 

@@ -203,21 +203,39 @@ test("the separate API execution candidate covers named resources and leaves dat
     ["secretsmanager:TagResource", secret], ["secretsmanager:GetRandomPassword", "*", westRegion],
   ];
   for (const args of allowed) assert.equal(decision(effective, ...args), "allow", args[0]);
-  // The AWS-managed aws/secretsmanager key policy grants via-service access
-  // directly; execution must not explicitly deny it, nor grant identity KMS allow.
-  for (const action of ["kms:GenerateDataKey", "kms:Decrypt"]) {
-    assert.equal(decision(effective, action, westKmsKey, secretKmsContext), "implicitDeny", action);
+  // Execution grants no identity-based KMS allow and imposes no explicit KMS
+  // deny, allowing AWS-managed key policies (secretsmanager, s3, lambda) to work
+  // while keeping every out-of-scope WestEdge v15 service explicitly denied.
+  for (const [action, context] of [
+    ["kms:GenerateDataKey", { "kms:ViaService": viaSecretsManager }],
+    ["kms:Decrypt", { "kms:ViaService": viaSecretsManager }],
+    ["kms:Decrypt", { "kms:ViaService": `s3.${AUTH_REGION}.amazonaws.com` }],
+    ["kms:Decrypt", { "kms:ViaService": `lambda.${AUTH_REGION}.amazonaws.com` }],
+    ["kms:Decrypt", { "kms:EncryptionContext:aws:lambda:FunctionArn": fn }],
+  ]) {
+    assert.equal(decision(effective, action, westKmsKey, context), "implicitDeny", action);
   }
-  const explicitKmsDenied = [
-    ["kms:GenerateDataKey", westKmsKey, {}],
-    ["kms:Decrypt", westKmsKey, {}],
-    ["kms:GenerateDataKey", westKmsKey, { "kms:ViaService": `dynamodb.${AUTH_REGION}.amazonaws.com` }],
-    ["kms:Decrypt", westKmsKey, { "kms:ViaService": `lambda.${AUTH_REGION}.amazonaws.com` }],
-    ["kms:GenerateDataKey", westKmsKey, { "kms:ViaService": "secretsmanager.us-east-1.amazonaws.com" }],
-    ...["kms:Encrypt", "kms:DescribeKey", "kms:CreateKey", "kms:CreateGrant", "kms:PutKeyPolicy", "kms:ScheduleKeyDeletion", "kms:ReEncryptFrom"]
-      .map(action => [action, westKmsKey, secretKmsContext]),
+  const westEdgeServices = new Set(westEdge.Statement.flatMap(s => Array.isArray(s.Action) ? s.Action : [s.Action]).map(a => a.split(":")[0]));
+  assert.deepEqual([...westEdgeServices].sort(), ["apigateway", "cloudfront", "cognito-idp", "dynamodb", "iam", "logs", "wafv2"]);
+  const wp009Tags = {
+    ...westRegion,
+    "aws:ResourceTag/Environment": "dev", "aws:ResourceTag/ManagedBy": "AWS-CDK",
+    "aws:ResourceTag/Project": "ShelfState", "aws:ResourceTag/WorkPackage": "WP-009",
+    "aws:TagKeys": ["Project"],
+  };
+  const explicitWestEdgeDenied = [
+    ["cloudfront:UpdateDistribution", `arn:aws:cloudfront::${AUTH_ACCOUNT}:distribution/E12TCUGJF32BOD`],
+    ["cloudfront:UpdateOriginAccessControl", `arn:aws:cloudfront::${AUTH_ACCOUNT}:origin-access-control/EN5JXKYHO4DZP`],
+    ["cloudfront:UpdateResponseHeadersPolicy", `arn:aws:cloudfront::${AUTH_ACCOUNT}:response-headers-policy/0137bf2a-82ae-4d9e-9ff3-a1715aebd4c8`],
+    ["wafv2:GetWebACL", `arn:aws:wafv2:us-east-1:${AUTH_ACCOUNT}:global/webacl/shelfstate-v4-dev-edge/459bf955-cb3a-491f-97e8-9584c6d1a9ac`],
+    ["dynamodb:UpdateTimeToLive", `arn:aws:dynamodb:${AUTH_REGION}:${AUTH_ACCOUNT}:table/shelfstate-v4-dev-session-auth`],
+    ["cognito-idp:TagResource", `arn:aws:cognito-idp:${AUTH_REGION}:${AUTH_ACCOUNT}:userpool/us-west-2_CE9uHxYds`, wp009Tags],
+    ["cognito-idp:UntagResource", `arn:aws:cognito-idp:${AUTH_REGION}:${AUTH_ACCOUNT}:userpool/us-west-2_CE9uHxYds`, wp009Tags],
+    ["iam:CreatePolicyVersion", `arn:aws:iam::${AUTH_ACCOUNT}:policy/shelfstate-v4-dev-auth-transaction-persistence`],
+    ["logs:DeleteLogGroup", log.replace("library-api", "auth")],
+    ["logs:PutRetentionPolicy", log.replace("library-api", "auth") + ":*"],
   ];
-  for (const args of explicitKmsDenied) assert.equal(decision(effective, ...args), "explicitDeny", args[0] + " " + args[1]);
+  for (const args of explicitWestEdgeDenied) assert.equal(decision(effective, ...args), "explicitDeny", args[0] + " " + args[1]);
   const denied = [
     ["lambda:AddPermission", fn, { "lambda:Principal": "*" }],
     ["lambda:CreateFunction", fn.replace("-dev-", "-prod-"), tags],

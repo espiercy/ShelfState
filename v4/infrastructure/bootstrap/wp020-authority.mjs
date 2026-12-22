@@ -86,6 +86,8 @@ const existingFunctions = existingRuntimeNames.map(name => `arn:aws:lambda:${AUT
 const existingRoles = existingRuntimeNames.map(name => `arn:aws:iam::${AUTH_ACCOUNT}:role/${name}`);
 const boundary = `arn:aws:iam::${AUTH_ACCOUNT}:policy/${LIBRARY_RUNTIME_BOUNDARY}`;
 const secret = `arn:aws:secretsmanager:${AUTH_REGION}:${AUTH_ACCOUNT}:secret:${LIBRARY_CURSOR_SECRET}-??????`;
+const viaSecretsManager = `secretsmanager.${AUTH_REGION}.amazonaws.com`;
+const secretKms = ["kms:GenerateDataKey", "kms:Decrypt"];
 const bootstrap = `arn:aws:ssm:${AUTH_REGION}:${AUTH_ACCOUNT}:parameter/cdk-bootstrap/hnb659fds/version`;
 const westRegion = { "aws:RequestedRegion": AUTH_REGION };
 const tags = { "aws:RequestTag/Project": "ShelfState", "aws:RequestTag/Environment": "dev", "aws:RequestTag/ManagedBy": "AWS-CDK" };
@@ -106,8 +108,10 @@ export function wp020ApiWestPolicy(state, versionId) {
   const logWrites = actions("logs", ["CreateLogGroup", "PutRetentionPolicy", "TagResource", "DeleteLogGroup"]);
   const bootstrapRead = allow("ssm:GetParameters", bootstrap);
   const assetRead = allow("s3:GetObject", objectArn);
-  const apiRead = allow("apigateway:GET", [api, ...collections, ...children]);
+  const apiRead = allow("apigateway:GET", execute ? [api, ...collections.map(path => path + "*")] : [api, ...collections, ...children]);
   const libraryLogs = allow(["logs:ListTagsForResource", "logs:GetDataProtectionPolicy", ...(execute ? logWrites : [])], logs);
+  const libraryRole = allow(actions("iam", ["GetRole", "GetRolePolicy", "ListRolePolicies", "ListAttachedRolePolicies",
+    ...(execute ? ["PutRolePolicy", "DeleteRolePolicy", "TagRole", "DeleteRole"] : [])]), role);
   const secretMetadata = allow(["secretsmanager:DescribeSecret", ...(execute ? ["secretsmanager:TagResource"] : [])], secret);
   const grants = [
     bootstrapRead,
@@ -118,8 +122,7 @@ export function wp020ApiWestPolicy(state, versionId) {
       // GenerateSecretString uses a regional action without a resource ARN.
       ...(execute ? ["secretsmanager:GetRandomPassword"] : [])], "*", westRegion),
     libraryLogs,
-    allow(actions("iam", ["GetRole", "GetRolePolicy", "ListRolePolicies", "ListAttachedRolePolicies",
-      ...(execute ? ["PutRolePolicy", "DeleteRolePolicy", "TagRole", "DeleteRole"] : [])]), role),
+    libraryRole,
     allow(actions("iam", ["GetPolicy", "GetPolicyVersion", "ListEntitiesForPolicy", "ListPolicyVersions",
       ...(execute ? ["CreatePolicy", "DeletePolicy"] : [])]), boundary),
     allow(actions("lambda", ["GetFunction", "GetFunctionConfiguration", "GetFunctionCodeSigningConfig", "GetFunctionRecursionConfig",
@@ -138,23 +141,26 @@ export function wp020ApiWestPolicy(state, versionId) {
   ];
   // Fit the execution document within IAM's size limit by grouping disjoint
   // service namespaces. Keep the existing Lambda lifecycle grants separate.
-  const grouped = [bootstrapRead, assetRead, apiRead, libraryLogs, secretMetadata];
+  const grouped = [bootstrapRead, assetRead, apiRead, libraryLogs, libraryRole, secretMetadata];
   const executionGrants = execute ? [
     allow([...grouped.flatMap(statement => statement.Action), "lambda:UpdateFunctionConfiguration"],
       [...grouped.flatMap(statement => statement.Resource), ...existingFunctions]),
     ...grants.filter(statement => !grouped.includes(statement)),
   ] : grants;
-  const scopedServices = ["apigateway:*", "iam:*", "lambda:*", "s3:*", "ssm:*", "logs:*", "secretsmanager:*"];
+  const scopedServices = ["apigateway:*", "iam:*", "lambda:*", "s3:*", "ssm:*", "logs:*", "secretsmanager:*", ...(execute ? secretKms : [])];
   const policy = { Version: "2012-10-17", Statement: [
     ...executionGrants,
     { Effect: "Deny", NotAction: scopedServices, Resource: "*" },
+    // AWS's managed aws/secretsmanager key needs no identity grant. Avoid
+    // blocking only CreateSecret's regional Secrets Manager KMS calls.
+    ...(execute ? [{ Effect: "Deny", Action: secretKms, Resource: "*", Condition: { StringNotEquals: { "kms:ViaService": viaSecretsManager } } }] : []),
     // WestEdge's intersecting grants are the existing IAM families, Auth
     // log group, and exact API child IDs. Reject their mutation here.
     denyOtherResources("iam:*", [role, boundary, ...(execute ? existingRoles : [])]),
     // WestEdge already limits PassRole on these two roles to Lambda. Keep all
     // other IAM actions on those roles denied during execution and rollback.
     ...(execute ? [{ Effect: "Deny", NotAction: "iam:PassRole", Resource: existingRoles }] : []),
-    { Effect: "Deny", Action: "logs:*", Resource: [AUTH_LOG_ARN, AUTH_LOG_ARN + ":*"] },
+    { Effect: "Deny", Action: "logs:*", Resource: execute ? AUTH_LOG_ARN + "*" : [AUTH_LOG_ARN, AUTH_LOG_ARN + ":*"] },
     { Effect: "Deny", Action: "apigateway:DELETE", Resource: execute ? protectedChildren : "*" },
   ] };
   assert.ok(JSON.stringify(policy).length <= 6144, "WP-020 West policy exceeds the IAM managed-policy limit");

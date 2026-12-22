@@ -22,6 +22,9 @@ const fn = `arn:aws:lambda:${AUTH_REGION}:${AUTH_ACCOUNT}:function:${dev}`;
 const log = `arn:aws:logs:${AUTH_REGION}:${AUTH_ACCOUNT}:log-group:/aws/lambda/${dev}`;
 const secretName = "shelfstate-v4-dev-library-cursor";
 const secret = `arn:aws:secretsmanager:${AUTH_REGION}:${AUTH_ACCOUNT}:secret:${secretName}-Ab012Z`;
+const westKmsKey = `arn:aws:kms:${AUTH_REGION}:${AUTH_ACCOUNT}:key/11111111-2222-3333-4444-555555555555`;
+const viaSecretsManager = `secretsmanager.${AUTH_REGION}.amazonaws.com`;
+const secretKmsContext = { "kms:ViaService": viaSecretsManager };
 const object = `arn:aws:s3:::${AUTH_ASSET_BUCKET}/wp020/${WP020_ARCHIVE_SHA256}.zip`;
 const api = `arn:aws:apigateway:${AUTH_REGION}::/apis/${AUTH_API_ID}`;
 const toolkit = `arn:aws:cloudformation:${AUTH_REGION}:${AUTH_ACCOUNT}:stack/CDKToolkit/toolkit-id`;
@@ -140,6 +143,9 @@ test("the temporary west preparation policy enables validation reads without res
     ["s3:PutObject", object], ["secretsmanager:GetSecretValue", secret],
     ["cloudfront:UpdateDistribution", `arn:aws:cloudfront::${AUTH_ACCOUNT}:distribution/E12TCUGJF32BOD`],
   ]) assert.notEqual(decision(effective, action, resource, context), "allow", action);
+  for (const action of ["kms:GenerateDataKey", "kms:Decrypt"]) {
+    assert.equal(decision(effective, action, westKmsKey, secretKmsContext), "explicitDeny", action);
+  }
 });
 
 test("WP-020 permits only configuration updates and Lambda role passing for the existing Auth and Health functions", () => {
@@ -197,6 +203,21 @@ test("the separate API execution candidate covers named resources and leaves dat
     ["secretsmanager:TagResource", secret], ["secretsmanager:GetRandomPassword", "*", westRegion],
   ];
   for (const args of allowed) assert.equal(decision(effective, ...args), "allow", args[0]);
+  // The AWS-managed aws/secretsmanager key policy grants via-service access
+  // directly; execution must not explicitly deny it, nor grant identity KMS allow.
+  for (const action of ["kms:GenerateDataKey", "kms:Decrypt"]) {
+    assert.equal(decision(effective, action, westKmsKey, secretKmsContext), "implicitDeny", action);
+  }
+  const explicitKmsDenied = [
+    ["kms:GenerateDataKey", westKmsKey, {}],
+    ["kms:Decrypt", westKmsKey, {}],
+    ["kms:GenerateDataKey", westKmsKey, { "kms:ViaService": `dynamodb.${AUTH_REGION}.amazonaws.com` }],
+    ["kms:Decrypt", westKmsKey, { "kms:ViaService": `lambda.${AUTH_REGION}.amazonaws.com` }],
+    ["kms:GenerateDataKey", westKmsKey, { "kms:ViaService": "secretsmanager.us-east-1.amazonaws.com" }],
+    ...["kms:Encrypt", "kms:DescribeKey", "kms:CreateKey", "kms:CreateGrant", "kms:PutKeyPolicy", "kms:ScheduleKeyDeletion", "kms:ReEncryptFrom"]
+      .map(action => [action, westKmsKey, secretKmsContext]),
+  ];
+  for (const args of explicitKmsDenied) assert.equal(decision(effective, ...args), "explicitDeny", args[0] + " " + args[1]);
   const denied = [
     ["lambda:AddPermission", fn, { "lambda:Principal": "*" }],
     ["lambda:CreateFunction", fn.replace("-dev-", "-prod-"), tags],

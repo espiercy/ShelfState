@@ -1,6 +1,6 @@
 # ShelfState V4 current-state and handoff index
 
-Updated 2026-12-22. **Evidence index only. Deployment requires separate authorization.**
+Updated 2026-12-28. **Evidence index only. Deployment requires separate authorization.**
 Detailed package rules remain in
 [the implementation plan](V4_IMPLEMENTATION_PLAN.md#b2-common-package-rules).
 
@@ -27,15 +27,59 @@ Detailed package rules remain in
 | WP-018 | **Complete and accepted by the owner.** See the [combined real-DynamoDB acceptance record](#wp-018-final-human-acceptance). |
 | WP-019 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-019-final-human-acceptance). |
 | WP-020 | **Complete and accepted by the owner.** API and edge stacks reached `UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` is `Deployed`, authenticated `LibraryRuntimeRole` DynamoDB access, `LibraryCursorSecret` retrieval, cross-instance cursor-key continuity, CRUD/move/idempotency/conflict/isolation checks, and exact-key synthetic cleanup passed. See the [WP-020 deployment and live verification checkpoint](#wp-020-deployment-and-live-verification-checkpoint). |
+| WP-021 | **Complete and accepted by the owner.** Bookshelf CRUD and bounded atomic structural delete (`0–96` Books in place, `409 STRUCTURAL_OPERATION_UNAVAILABLE` at `97+`) were implemented across Slices 1–3 (`56fe8e56`, `bb91df1c`, `63e8a988`), deployed to dev API and Edge (`UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` `Deployed`), and verified live (`23/23` checks, `0` WARN/ERROR log streams, `213` synthetic rows deleted, `0` remaining). See the [WP-021 Bookshelf CRUD and bounded structural delete checkpoint](#wp-021-bookshelf-crud-and-bounded-structural-delete-checkpoint). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | None active — [WP-020 — Conditional Book CRUD and move](V4_IMPLEMENTATION_PLAN.md#wp-020--conditional-book-crud-and-move) is complete and accepted by the owner; next planned package is [WP-021 — Bookshelf CRUD and bounded structural delete](V4_IMPLEMENTATION_PLAN.md#wp-021--bookshelf-crud-and-bounded-structural-delete) (not started). See the [WP-020 deployment and live verification checkpoint](#wp-020-deployment-and-live-verification-checkpoint). |
-| Repository baseline | WP-020 local implementation accepted at `4b97e11`; temporary WP-020 API execution authority redesign committed at `69aeac8`. Library infrastructure (`661dbea`), Library domain rules (`2df70cf`), and WP-012 identity integration (`72eb1f4`) remain preserved. |
-| Development AWS | Library persistence stack `CREATE_COMPLETE`; API (`shelfstate-v4-dev-library-api`, WP-020), Cognito, and edge (`shelfstate-v4-dev-edge-delivery`, WP-020, CloudFront `E12TCUGJF32BOD` `Deployed`) stacks `UPDATE_COMPLETE`. `AuthBoundary` is v5; `ShelfStateV4DevLibraryBoundary` is attached to `shelfstate-v4-dev-library-api`; `LibraryCursorSecret` (`...-uJxBN0`) is retained. |
+| Active package | None active — [WP-021 — Bookshelf CRUD and bounded structural delete](V4_IMPLEMENTATION_PLAN.md#wp-021--bookshelf-crud-and-bounded-structural-delete) is complete and accepted by the owner; next planned package is [WP-022 — Real-DynamoDB concurrency qualification](V4_IMPLEMENTATION_PLAN.md#wp-022--real-dynamodb-concurrency-qualification) (not started). See the [WP-021 Bookshelf CRUD and bounded structural delete checkpoint](#wp-021-bookshelf-crud-and-bounded-structural-delete-checkpoint). |
+| Repository baseline | WP-021 local Slices 1–3 committed at `56fe8e56`, `bb91df1c`, and `63e8a988`. WP-020 local baseline (`4b97e11`), authority redesign (`69aeac8`), Library infrastructure (`661dbea`), Library domain rules (`2df70cf`), and WP-012 identity integration (`72eb1f4`) remain preserved. |
+| Development AWS | Library persistence stack `CREATE_COMPLETE`; API (`shelfstate-v4-dev-library-api`, WP-021), Cognito, and edge (`shelfstate-v4-dev-edge-delivery`, WP-021, CloudFront `E12TCUGJF32BOD` `Deployed`) stacks `UPDATE_COMPLETE`. `AuthBoundary` is v5; `ShelfStateV4DevLibraryBoundary` is attached to `shelfstate-v4-dev-library-api`; `LibraryCursorSecret` (`...-uJxBN0`) is retained. |
+
+## WP-021 Bookshelf CRUD and bounded structural delete checkpoint
+
+WP-021 was implemented across three independently reviewed local slices and accepted by the owner after dev deployment
+and live verification on 2026-12-28:
+
+- **Local Slices 1–3:**
+  - Slice 1 (`56fe8e56e9270bbe8f70a75e435d52b73c1663c2`): Bookshelf get, list, create, and rename commands,
+    `bookshelfNameKey` NFC/case-folded uniqueness, 200-shelf limit, default-shelf protection, optimistic preconditions,
+    non-disclosing `RESOURCE_NOT_FOUND`, and idempotent create replay/conflict/failure handling.
+  - Slice 2 (`bb91df1c706248821c622e082c0efb130cf21235`): Bounded structural delete/reassign (`delete-bookshelf.mjs`)
+    with server-selected default shelf destination, `BOOKSHELF_DELETE_OPERATION` / `BOOKSHELF_DELETED` idempotency
+    receipts, atomic `0–96` Book reassignment (`<= 99` DynamoDB transaction items with `#isDefault = :isDefault` guard),
+    and `409 STRUCTURAL_OPERATION_UNAVAILABLE` with zero partial writes at `97+` Books.
+  - Slice 3 (`63e8a9889778b63ab135e32f54da96ca3776171d`): HTTP handler and contract wiring for all five Bookshelf routes
+    (`GET`/`POST /api/v1/bookshelves`, `GET`/`PATCH /api/v1/bookshelves/{bookshelfId}`,
+    `POST /api/v1/bookshelves/{bookshelfId}/delete`), Lambda packaging manifest, `wp021-bookshelves` synthesis phase
+    (preserving `wp020-library`), two uncached CloudFront behaviors (`/api/v1/bookshelves`, `/api/v1/bookshelves/*`), and
+    `"isDefault"` added to `LibraryRuntimeRole` transactional `dynamodb:DeleteItem` attributes (`492/492` `infra:test`).
+- **Slice 4b Dev Deployment (`us-west-2`, account `710058944513`):**
+  - Published and readback-verified `wp021/533fc13e3550574ef7349e38d91c72547327e9c250fa9e15ae5ee177fc49fefc.zip`
+    (`3,510,688` bytes, S3 `VersionId: RaqHhd4BVJLZ0FlJ1jfcyZiSm9N18CMA`) in `cdk-hnb659fds-assets-710058944513-us-west-2`.
+  - Executed API change set `fb44dda2-c249-43a1-9936-961d02852627` on `shelfstate-v4-dev-library-api` (template SHA-256
+    `085ef9a9bce803944954406359d349fd0b91749da7088441a3acbe7ab65cf42b`, `UPDATE_COMPLETE`, `37` events) using targeted
+    temporary West policy `v25` (`5,038` bytes, no blanket `NotAction` KMS deny, all 15 prior routes and 3 integrations
+    explicitly protected). Verified `LibraryFunction` `CodeSha256`, `12` invoke permissions, five new Bookshelf routes
+    (`cm7l9ln`, `jtiweuk`, `zthut48`, `3h7oiyr`, `ploxrk6`), and live `"isDefault"` `DeleteItem` grant; retired and
+    deleted `v25` back to steady `West v14`.
+  - Executed Edge change set `991db086-761d-49bd-b13a-b8fa9b7fd647` on `shelfstate-v4-dev-edge-delivery` (template
+    SHA-256 `1612240233ad133822435638379f81c8d992d054cb763ab23bca6268ebd0692c`, `UPDATE_COMPLETE`, `5` events) under
+    steady `West v14` + `WestEdge v15`. Verified CloudFront `E12TCUGJF32BOD` `Deployed` with only `/api/v1/bookshelves`
+    and `/api/v1/bookshelves/*` added. Confirmed steady authority (`West v14`, `WestEdge v15`, `East v6`, `westVersions`
+    `["v11","v12","v13","v14"]`, both `CDKToolkit` caller windows `CLOSED`).
+- **Live Verification & Cleanup (`https://dev.shelfstate.codecorax.com`):**
+  - Passed `23/23` observations across two isolated synthetic owners: unauthenticated `401`, pre-init `409`/`404`,
+    Origin & CSRF `403` on all three mutations, CRUD/rename/idempotency/Unicode-case conflict/default-protection/paging
+    & cross-owner cursor/resource isolation, real-DynamoDB concurrent case-collision race (`1` winner `201`, `1` loser
+    `409 BOOKSHELF_NAME_CONFLICT`), and `0`/`1`/`96`/`97`-Book structural delete/reassign boundaries (`1`-Book live
+    `"isDefault"` `DeleteItem` proof, `96`-Book atomic 99-item `TransactWriteItems` in `689 ms`, `97`-Book `409
+    STRUCTURAL_OPERATION_UNAVAILABLE` with zero partial writes verified by strong readback).
+  - `/aws/lambda/shelfstate-v4-dev-library-api` recorded `0` WARN/ERROR log streams. Conditional exact-key cleanup
+    deleted `213` synthetic rows (`209` library, `2` session-auth, `2` identity-account), and strongly consistent
+    readbacks verified `0` remaining rows across all three tables. No new recurring AWS cost was introduced.
 
 ## WP-020 Book update and move checkpoint
 

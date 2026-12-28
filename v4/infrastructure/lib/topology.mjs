@@ -16,7 +16,9 @@ import { addOAuthApi } from "./oauth-api.mjs";
 import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, oauthCode, SESSION_INTEGRATION_PHASE } from "../bootstrap/oauth-api-model.mjs";
 import { assertWp012Development, WP012_EDGE_BINDINGS, WP012_POST_PATHS } from "../bootstrap/wp012-integration.mjs";
 import { addLibraryRuntime } from "./library-runtime.mjs";
-import { assertWp020Bindings, WP020_LIBRARY_PHASE, WP020_WRITE_PATHS } from "../bootstrap/wp020-library.mjs";
+import {
+  assertWp020Bindings, WP020_LIBRARY_PHASE, WP020_WRITE_PATHS, WP021_BOOKSHELF_PHASE, WP021_WRITE_PATHS,
+} from "../bootstrap/wp020-library.mjs";
 
 import { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
 export { CAPABILITY_DEFINITIONS } from "./capabilities.mjs";
@@ -39,7 +41,8 @@ function stackEnvironment(config, region) {
 export function createEnvironmentTopology(app, config, options = {}) {
   assert.ok(Object.keys(options).every(key => ["implementationPhase", "initializationPhase", "initializationBindings"].includes(key)), "Unsupported topology option");
   const phase = options.initializationPhase;
-  const libraryRuntime = phase === WP020_LIBRARY_PHASE;
+  const wp021Bookshelves = phase === WP021_BOOKSHELF_PHASE;
+  const libraryRuntime = phase === WP020_LIBRARY_PHASE || wp021Bookshelves;
   const sessions = phase === SESSION_INTEGRATION_PHASE || libraryRuntime;
   const authPhase = libraryRuntime ? SESSION_INTEGRATION_PHASE : phase;
   const oauthPhase = phase === "oauth-api" || phase === ACCOUNT_PROVISIONING_PHASE || sessions;
@@ -72,7 +75,7 @@ export function createEnvironmentTopology(app, config, options = {}) {
   }
   if (phase === "edge-static") assertStaticEdgeBindings(options.initializationBindings, config.accountId);
   else if (phase === "edge-routing") assertEdgeRoutingBindings(options.initializationBindings, config.accountId);
-  else if (libraryRuntime) assertWp020Bindings(config, options.initializationBindings);
+  else if (libraryRuntime) assertWp020Bindings(config, options.initializationBindings, phase);
   else if (oauthPhase) {
     assert.equal(config.accountId, AUTH_ACCOUNT);
     if (sessions) assertWp012Development(config);
@@ -126,7 +129,7 @@ export function createEnvironmentTopology(app, config, options = {}) {
       stack.templateOptions.metadata.ShelfState.InitializationPhase = apiPhase;
       const api = addLibraryApi(stack, config, apiPhase);
       if (oauthPhase) addOAuthApi(stack, api, libraryRuntime ? options.initializationBindings.auth : options.initializationBindings, authPhase);
-      if (libraryRuntime) addLibraryRuntime(stack, api, options.initializationBindings.library);
+      if (libraryRuntime) addLibraryRuntime(stack, api, options.initializationBindings.library, phase);
     }
     if (definition.key === "edge-certificate" && phase === "certificate") {
       stack.templateOptions.description = "ShelfState V4 dev edge-certificate (WP-007 local preparation)";
@@ -144,7 +147,8 @@ export function createEnvironmentTopology(app, config, options = {}) {
       stack.templateOptions.description = "ShelfState V4 dev edge-delivery (WP-007 local preparation)";
       stack.templateOptions.metadata.ShelfState.WorkPackage = "WP-007";
       stack.templateOptions.metadata.ShelfState.InitializationPhase = "edge-routing";
-      const mutationPaths = libraryRuntime ? [...WP012_POST_PATHS, ...WP020_WRITE_PATHS] : sessions ? WP012_POST_PATHS : [];
+      const mutationPaths = wp021Bookshelves ? [...WP012_POST_PATHS, ...WP021_WRITE_PATHS]
+        : libraryRuntime ? [...WP012_POST_PATHS, ...WP020_WRITE_PATHS] : sessions ? WP012_POST_PATHS : [];
       addEdgeRouting(stack, config, sessions ? WP012_EDGE_BINDINGS : options.initializationBindings, mutationPaths);
     }
     if (definition.key === "identity-session" && implementationPhase === "identity-session") {

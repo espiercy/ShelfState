@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { BOOK_FIELDS } from "../../backend/domain/library-schema.mjs";
-import { BOOKS_PATH, LIBRARY_PATH } from "../../contracts/library-http.mjs";
+import { BOOKS_PATH, BOOKSHELVES_PATH, LIBRARY_PATH } from "../../contracts/library-http.mjs";
 import { LIBRARY_OWNER_KEY_PREFIX } from "../../contracts/library-persistence.mjs";
 import { digest, object } from "../../scripts/release/schema.mjs";
 import {
@@ -10,7 +10,9 @@ import {
 import { assertWp012Development } from "./wp012-integration.mjs";
 
 export const WP020_LIBRARY_PHASE = "wp020-library";
+export const WP021_BOOKSHELF_PHASE = "wp021-bookshelves";
 export const WP020_WRITE_PATHS = Object.freeze([LIBRARY_PATH, BOOKS_PATH, BOOKS_PATH + "/*"]);
+export const WP021_WRITE_PATHS = Object.freeze([...WP020_WRITE_PATHS, BOOKSHELVES_PATH, BOOKSHELVES_PATH + "/*"]);
 export const LIBRARY_RUNTIME_NAME = "shelfstate-v4-dev-library-api";
 export const LIBRARY_TABLE = "shelfstate-v4-dev-library";
 export const LIBRARY_CURSOR_SECRET = "shelfstate-v4-dev-library-cursor";
@@ -23,19 +25,21 @@ const sessionArn = tableArn(AUTH_TABLE);
 const accountArn = tableArn(AUTH_IDENTITY_TABLE);
 const libraryArn = tableArn(LIBRARY_TABLE);
 
-export function libraryCode(asset) {
+export function libraryCode(asset, phase = WP020_LIBRARY_PHASE) {
+  assert.ok([WP020_LIBRARY_PHASE, WP021_BOOKSHELF_PHASE].includes(phase), "Unsupported Library phase");
   object(asset, ["sha256", "versionId"], "Version-pinned Library ZIP");
   digest(asset.sha256);
   assert.match(asset.versionId, /^[A-Za-z0-9./_+=-]{1,1024}$/);
   assert.notEqual(asset.versionId, "null");
-  return { S3Bucket: AUTH_ASSET_BUCKET, S3Key: `wp020/${asset.sha256}.zip`, S3ObjectVersion: asset.versionId };
+  const prefix = phase === WP021_BOOKSHELF_PHASE ? "wp021" : "wp020";
+  return { S3Bucket: AUTH_ASSET_BUCKET, S3Key: `${prefix}/${asset.sha256}.zip`, S3ObjectVersion: asset.versionId };
 }
 
-export function assertWp020Bindings(config, bindings) {
+export function assertWp020Bindings(config, bindings, phase = WP020_LIBRARY_PHASE) {
   assertWp012Development(config);
   object(bindings, ["auth", "library"], "Explicit existing Auth and new Library assets");
   oauthCode(bindings.auth, SESSION_INTEGRATION_PHASE);
-  libraryCode(bindings.library);
+  libraryCode(bindings.library, phase);
 }
 
 const leading = "dynamodb:LeadingKeys";
@@ -58,6 +62,7 @@ const entities = [...row, "generationId", "id", "createdAt", "updatedAt", "entit
 const transactionPut = [...new Set([...claims, ...control, ...entities, "operationId", "attemptId"])]
   .filter(name => name !== "activeOperation");
 const deleteBook = [...row, "entityRevision"];
+const deleteEntity = phase => phase === WP021_BOOKSHELF_PHASE ? [...deleteBook, "isDefault"] : deleteBook;
 
 function scopedKeys(key) {
   return { "ForAllValues:StringLike": { [leading]: key }, Null: { [leading]: "false" } };
@@ -79,7 +84,8 @@ const authKms = { "kms:ViaService": `dynamodb.${AUTH_REGION}.amazonaws.com`,
   "kms:EncryptionContext:aws:dynamodb:tableName": [AUTH_TABLE, AUTH_IDENTITY_TABLE],
   "kms:EncryptionContext:aws:dynamodb:subscriberId": AUTH_ACCOUNT };
 
-export function libraryRuntimePolicy(secretArn) {
+export function libraryRuntimePolicy(secretArn, phase = WP020_LIBRARY_PHASE) {
+  assert.ok([WP020_LIBRARY_PHASE, WP021_BOOKSHELF_PHASE].includes(phase), "Unsupported Library phase");
   const allow = (Action, Resource, Condition) => ({ Effect: "Allow", Action, Resource, ...(Condition && { Condition }) });
   return { Version: "2012-10-17", Statement: [
     allow("dynamodb:GetItem", sessionArn, { ...scopedKeys("SESSION#*"), Null: { [leading]: "false", [enclosing]: "true" } }),
@@ -88,7 +94,7 @@ export function libraryRuntimePolicy(secretArn) {
     allow(writes[0], libraryArn, scopedWrite(claims, false)),
     allow(writes[0], libraryArn, scopedWrite(transactionPut, true)),
     allow(writes[1], libraryArn, scopedWrite(control, true)),
-    allow(writes[2], libraryArn, scopedWrite(deleteBook, true)),
+    allow(writes[2], libraryArn, scopedWrite(deleteEntity(phase), true)),
     allow(logs, logArn),
     allow(getSecret, secretArn, { StringEquals: { [stage]: "AWSCURRENT" } }),
     allow(decrypt, LAMBDA_ENVIRONMENT_KEY, { StringEquals: envKms }),

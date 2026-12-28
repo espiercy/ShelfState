@@ -4,15 +4,16 @@ import { CfnManagedPolicy, CfnRole } from "aws-cdk-lib/aws-iam";
 import { CfnFunction, CfnPermission } from "aws-cdk-lib/aws-lambda";
 import { CfnLogGroup } from "aws-cdk-lib/aws-logs";
 import { CfnSecret } from "aws-cdk-lib/aws-secretsmanager";
-import { LIBRARY_ROUTES } from "../../contracts/library-http.mjs";
+import { LIBRARY_ROUTES, WP020_LIBRARY_ROUTES } from "../../contracts/library-http.mjs";
 import { AUTH_ACCOUNT, AUTH_IDENTITY_TABLE, AUTH_REGION, AUTH_TABLE } from "../bootstrap/oauth-api-model.mjs";
 import {
   libraryCode, LIBRARY_CURSOR_SECRET, LIBRARY_LOG_NAME, LIBRARY_RUNTIME_BOUNDARY, LIBRARY_RUNTIME_NAME,
-  LIBRARY_TABLE, libraryRuntimeBoundary, libraryRuntimePolicy,
+  LIBRARY_TABLE, libraryRuntimeBoundary, libraryRuntimePolicy, WP020_LIBRARY_PHASE, WP021_BOOKSHELF_PHASE,
 } from "../bootstrap/wp020-library.mjs";
 
-export function addLibraryRuntime(stack, api, artifact) {
-  const code = libraryCode(artifact);
+export function addLibraryRuntime(stack, api, artifact, phase = WP020_LIBRARY_PHASE) {
+  const code = libraryCode(artifact, phase);
+  const routes = phase === WP021_BOOKSHELF_PHASE ? LIBRARY_ROUTES : WP020_LIBRARY_ROUTES;
   const stable = (resource, id) => { resource.overrideLogicalId(id); return resource; };
   const cursor = stable(new CfnSecret(stack, "LibraryCursorSecret", {
     name: LIBRARY_CURSOR_SECRET,
@@ -33,7 +34,7 @@ export function addLibraryRuntime(stack, api, artifact) {
     assumeRolePolicyDocument: { Version: "2012-10-17", Statement: [
       { Effect: "Allow", Action: "sts:AssumeRole", Principal: { Service: "lambda.amazonaws.com" } },
     ] },
-    policies: [{ policyName: "LibraryApiAccess", policyDocument: libraryRuntimePolicy(cursor.ref) }],
+    policies: [{ policyName: "LibraryApiAccess", policyDocument: libraryRuntimePolicy(cursor.ref, phase) }],
   }), "LibraryRuntimeRole");
   const timeout = 15;
   const handler = stable(new CfnFunction(stack, "LibraryFunction", {
@@ -54,9 +55,9 @@ export function addLibraryRuntime(stack, api, artifact) {
     apiId: api.ref, integrationType: "AWS_PROXY", integrationMethod: "POST", integrationUri: handler.attrArn,
     payloadFormatVersion: "2.0", timeoutInMillis: timeout * 1000,
   }), "LibraryIntegration");
-  for (const [kind, routeKey] of Object.entries(LIBRARY_ROUTES)) {
+  for (const [kind, routeKey] of Object.entries(routes)) {
     const permissionId = `Library${kind}InvokePermission`;
-    const permissionPath = routeKey.replace(" ", "").replace("{bookId}", "*");
+    const permissionPath = routeKey.replace(" ", "").replace(/\{[^}]+\}/g, "*");
     const permission = stable(new CfnPermission(stack, permissionId, {
       action: "lambda:InvokeFunction", functionName: handler.attrArn, principal: "apigateway.amazonaws.com",
       sourceAccount: AUTH_ACCOUNT,

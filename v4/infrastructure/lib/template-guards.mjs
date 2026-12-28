@@ -13,9 +13,10 @@ import { ACCOUNT_PROVISIONING_PHASE, AUTH_ACCOUNT, AUTH_REGION } from "../bootst
 import { assertWp012Development, assertWp012Template, WP012_COMPONENTS } from "../bootstrap/wp012-integration.mjs";
 import {
   assertWp020Bindings, libraryCode, LIBRARY_CURSOR_SECRET, LIBRARY_LOG_NAME, LIBRARY_RUNTIME_NAME,
-  libraryRuntimeBoundary, libraryRuntimePolicy, WP020_WRITE_PATHS,
+  libraryRuntimeBoundary, libraryRuntimePolicy, WP020_LIBRARY_PHASE, WP020_WRITE_PATHS,
+  WP021_BOOKSHELF_PHASE, WP021_WRITE_PATHS,
 } from "../bootstrap/wp020-library.mjs";
-import { LIBRARY_ROUTES } from "../../contracts/library-http.mjs";
+import { LIBRARY_ROUTES, WP020_LIBRARY_ROUTES } from "../../contracts/library-http.mjs";
 import { CLOUDFRONT_POST_METHODS } from "../bootstrap/edge-routing-contract.mjs";
 
 export const STATEFUL_POLICY_METADATA = "ShelfStateStatefulPolicy";
@@ -329,15 +330,17 @@ export function validateWp012Assembly(assembly, config, asset) {
 
 // Local synthesis check. Effective authority and actual change sets are
 // verified separately against the deployed baseline before execution.
-export function validateWp020Assembly(assembly, config, bindings) {
-  assertWp020Bindings(config, bindings);
+function validateLibraryAssembly(assembly, config, bindings, phase) {
+  assertWp020Bindings(config, bindings, phase);
+  const expectedRoutes = phase === WP021_BOOKSHELF_PHASE ? LIBRARY_ROUTES : WP020_LIBRARY_ROUTES;
+  const expectedPaths = phase === WP021_BOOKSHELF_PHASE ? WP021_WRITE_PATHS : WP020_WRITE_PATHS;
   const boundary = "LibraryRuntimeBoundary";
   const secret = { Ref: "LibraryCursorSecret" };
   const added = {
     LibraryCursorSecret: "AWS::SecretsManager::Secret", [boundary]: "AWS::IAM::ManagedPolicy", LibraryRuntimeRole: "AWS::IAM::Role",
     LibraryLogGroup: "AWS::Logs::LogGroup", LibraryFunction: "AWS::Lambda::Function", LibraryIntegration: "AWS::ApiGatewayV2::Integration",
   };
-  for (const name of Object.keys(LIBRARY_ROUTES)) {
+  for (const name of Object.keys(expectedRoutes)) {
     added[`Library${name}Route`] = "AWS::ApiGatewayV2::Route";
     added[`Library${name}InvokePermission`] = "AWS::Lambda::Permission";
   }
@@ -351,7 +354,7 @@ export function validateWp020Assembly(assembly, config, bindings) {
       assertRetained("LibraryCursorSecret", cursor);
       assert.equal(cursor.Properties.Name, LIBRARY_CURSOR_SECRET);
       assert.equal(cursor.Properties.SecretString, undefined);
-      assert.deepEqual(handler.Properties.Code, libraryCode(bindings.library));
+      assert.deepEqual(handler.Properties.Code, libraryCode(bindings.library, phase));
       assert.equal(handler.Properties.FunctionName, LIBRARY_RUNTIME_NAME);
       assert.equal(handler.Properties.Handler, "backend/http/library-runtime.handler");
       assert.deepEqual(handler.Properties.Role, { "Fn::GetAtt": ["LibraryRuntimeRole", "Arn"] });
@@ -364,7 +367,7 @@ export function validateWp020Assembly(assembly, config, bindings) {
         { Effect: "Allow", Action: "sts:AssumeRole", Principal: { Service: "lambda.amazonaws.com" } },
       ] });
       assert.deepEqual(role.Properties.PermissionsBoundary, { Ref: boundary });
-      assert.deepEqual(role.Properties.Policies, [{ PolicyName: "LibraryApiAccess", PolicyDocument: libraryRuntimePolicy(secret) }]);
+      assert.deepEqual(role.Properties.Policies, [{ PolicyName: "LibraryApiAccess", PolicyDocument: libraryRuntimePolicy(secret, phase) }]);
       assert.deepEqual(resources[boundary].Properties.PolicyDocument, libraryRuntimeBoundary(secret));
       const functionArn = { "Fn::GetAtt": ["LibraryFunction", "Arn"] };
       const integration = resources.LibraryIntegration.Properties;
@@ -372,7 +375,7 @@ export function validateWp020Assembly(assembly, config, bindings) {
       assert.deepEqual(integration.IntegrationUri, functionArn);
       assert.equal(integration.IntegrationType, "AWS_PROXY");
       assert.equal(integration.PayloadFormatVersion, "2.0");
-      for (const [name, key] of Object.entries(LIBRARY_ROUTES)) {
+      for (const [name, key] of Object.entries(expectedRoutes)) {
         const permissionId = `Library${name}InvokePermission`;
         const route = resources[`Library${name}Route`];
         assert.deepEqual(route.DependsOn, [permissionId]);
@@ -383,7 +386,7 @@ export function validateWp020Assembly(assembly, config, bindings) {
         assert.deepEqual(resources[permissionId].Properties, {
           Action: "lambda:InvokeFunction", FunctionName: functionArn, Principal: "apigateway.amazonaws.com", SourceAccount: AUTH_ACCOUNT,
           SourceArn: { "Fn::Join": ["", [`arn:aws:execute-api:${AUTH_REGION}:${AUTH_ACCOUNT}:`, { Ref: "Api" },
-            `/$default/${key.replace(" ", "").replace("{bookId}", "*")}`]] },
+            `/$default/${key.replace(" ", "").replace(/\{[^}]+\}/g, "*")}`]] },
         });
       }
       for (const id of Object.keys(added)) delete resources[id];
@@ -391,12 +394,20 @@ export function validateWp020Assembly(assembly, config, bindings) {
     if (capability === "edge-delivery") {
       const behaviors = resources.Distribution.Properties.DistributionConfig.CacheBehaviors;
       const fallback = behaviors.at(-1);
-      const newBehaviors = behaviors.splice(-1 - WP020_WRITE_PATHS.length, WP020_WRITE_PATHS.length);
-      assert.deepEqual(newBehaviors, WP020_WRITE_PATHS.map(PathPattern => ({ ...fallback, PathPattern, AllowedMethods: [...CLOUDFRONT_POST_METHODS] })));
+      const newBehaviors = behaviors.splice(-1 - expectedPaths.length, expectedPaths.length);
+      assert.deepEqual(newBehaviors, expectedPaths.map(PathPattern => ({ ...fallback, PathPattern, AllowedMethods: [...CLOUDFRONT_POST_METHODS] })));
     }
     return { stackName: artifact.stackName, environment: artifact.environment, terminationProtection: artifact.terminationProtection, template };
   });
   validateWp012Assembly({ stacks }, config, bindings.auth);
+}
+
+export function validateWp020Assembly(assembly, config, bindings) {
+  return validateLibraryAssembly(assembly, config, bindings, WP020_LIBRARY_PHASE);
+}
+
+export function validateWp021Assembly(assembly, config, bindings) {
+  return validateLibraryAssembly(assembly, config, bindings, WP021_BOOKSHELF_PHASE);
 }
 
 // Local inspection ONLY. The normal foundation/release validator remains empty-

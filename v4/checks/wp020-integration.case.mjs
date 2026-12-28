@@ -5,18 +5,18 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test, { before } from "node:test";
 import { App } from "aws-cdk-lib";
-import { LIBRARY_ROUTES } from "../contracts/library-http.mjs";
+import { BOOKSHELF_ROUTES, LIBRARY_ROUTES, WP020_LIBRARY_ROUTES } from "../contracts/library-http.mjs";
 import {
   AUTH_ACCOUNT, AUTH_IDENTITY_TABLE, AUTH_REGION, AUTH_TABLE, IDENTITY_SESSION_TABLE_KEY,
   LAMBDA_ENVIRONMENT_KEY, SESSION_INTEGRATION_PHASE,
 } from "../infrastructure/bootstrap/oauth-api-model.mjs";
 import { ALL_VIEWER_EXCEPT_HOST_HEADER_POLICY_ID, CACHING_DISABLED_POLICY_ID } from "../infrastructure/bootstrap/edge-routing-contract.mjs";
 import {
-  LIBRARY_CURSOR_SECRET, LIBRARY_RUNTIME_NAME, LIBRARY_TABLE, WP020_LIBRARY_PHASE,
+  LIBRARY_CURSOR_SECRET, LIBRARY_RUNTIME_NAME, LIBRARY_TABLE, WP020_LIBRARY_PHASE, WP021_BOOKSHELF_PHASE,
   libraryRuntimeBoundary, libraryRuntimePolicy,
 } from "../infrastructure/bootstrap/wp020-library.mjs";
 import { resolveEnvironmentConfig } from "../infrastructure/lib/environment.mjs";
-import { validateWp020Assembly } from "../infrastructure/lib/template-guards.mjs";
+import { validateWp020Assembly, validateWp021Assembly } from "../infrastructure/lib/template-guards.mjs";
 import { createEnvironmentTopology } from "../infrastructure/lib/topology.mjs";
 import { packageLibraryLambda } from "../scripts/package-library-lambda.mjs";
 import { hash } from "../scripts/release/schema.mjs";
@@ -28,12 +28,17 @@ const asset = digit => ({ sha256: digit.repeat(64), versionId: "OfflinePreview" 
 const bindings = { auth: asset("1"), library: asset("2") };
 const templateFor = (assembly, capability) => assembly.stacks.find(stack => stack.template.Metadata.ShelfState.Capability === capability).template;
 let assembly;
+let wp021Assembly;
 let baseline;
 before(() => {
   const app = new App({ analyticsReporting: false });
   createEnvironmentTopology(app, config, { initializationPhase: WP020_LIBRARY_PHASE, initializationBindings: bindings });
   assembly = app.synth();
   validateWp020Assembly(assembly, config, bindings);
+  const wp021App = new App({ analyticsReporting: false });
+  createEnvironmentTopology(wp021App, config, { initializationPhase: WP021_BOOKSHELF_PHASE, initializationBindings: bindings });
+  wp021Assembly = wp021App.synth();
+  validateWp021Assembly(wp021Assembly, config, bindings);
   const prior = new App({ analyticsReporting: false });
   createEnvironmentTopology(prior, config, { initializationPhase: SESSION_INTEGRATION_PHASE, initializationBindings: bindings.auth });
   baseline = prior.synth();
@@ -58,7 +63,7 @@ test("WP-020 adds one isolated Library Lambda and the seven exact route grants w
   });
   assert.deepEqual(api.LibraryIntegration.Properties.IntegrationUri, { "Fn::GetAtt": ["LibraryFunction", "Arn"] });
   assert.equal(api.LibraryIntegration.Properties.PayloadFormatVersion, "2.0");
-  for (const [kind, key] of Object.entries(LIBRARY_ROUTES)) {
+  for (const [kind, key] of Object.entries(WP020_LIBRARY_ROUTES)) {
     const route = api[`Library${kind}Route`].Properties;
     const grant = api[`Library${kind}InvokePermission`].Properties;
     assert.equal(route.AuthorizationType, "NONE");
@@ -168,6 +173,74 @@ test("WP-020 synthesis rejects nondevelopment targets and unrelated template dri
   assert.throws(() => validateWp020Assembly(modify("library-api", r => { r.LibraryIntegration.Properties.IntegrationUri = "other"; }), config, bindings));
   assert.throws(() => validateWp020Assembly(modify("library-api", r => { r.LibraryDeleteBookInvokePermission.Properties.SourceArn = "*"; }), config, bindings));
   assert.throws(() => validateWp020Assembly(modify("edge-delivery", r => { r.Distribution.Properties.DistributionConfig.WebACLId = ""; }), config, bindings));
+});
+
+test("WP-021 adds the five bookshelf routes, two uncached edge behaviors, and transactional isDefault delete attribute", () => {
+  const api = templateFor(wp021Assembly, "library-api").Resources;
+  const wp020Api = templateFor(assembly, "library-api").Resources;
+  const prior = templateFor(baseline, "library-api").Resources;
+  assert.equal(Object.keys(api).length - Object.keys(prior).length, 30);
+  assert.equal(Object.keys(api).length - Object.keys(wp020Api).length, 10);
+  for (const [id, resource] of Object.entries(prior)) assert.deepEqual(api[id], resource, id);
+  assert.deepEqual(templateFor(wp021Assembly, "cognito-login"), templateFor(baseline, "cognito-login"));
+  assert.equal(api.LibraryFunction.Properties.Code.S3Key, `wp021/${bindings.library.sha256}.zip`);
+  assert.equal(Object.keys(BOOKSHELF_ROUTES).length, 5);
+  for (const [kind, key] of Object.entries(LIBRARY_ROUTES)) {
+    const route = api[`Library${kind}Route`].Properties;
+    const grant = api[`Library${kind}InvokePermission`].Properties;
+    assert.equal(route.AuthorizationType, "NONE");
+    assert.equal(route.RouteKey, key);
+    assert.equal(grant.Principal, "apigateway.amazonaws.com");
+    assert.equal(grant.SourceAccount, AUTH_ACCOUNT);
+    assert.equal(grant.Action, "lambda:InvokeFunction");
+    assert.deepEqual(grant.FunctionName, { "Fn::GetAtt": ["LibraryFunction", "Arn"] });
+    assert.equal(grant.SourceArn["Fn::Join"][1].at(-1), `/$default/${key.replace(" ", "").replace(/\{[^}]+\}/g, "*")}`);
+  }
+  assert.equal(
+    api.LibraryDeleteBookshelfInvokePermission.Properties.SourceArn["Fn::Join"][1].at(-1),
+    "/$default/POST/api/v1/bookshelves/*/delete",
+  );
+
+  const edge = templateFor(wp021Assembly, "edge-delivery").Resources.Distribution.Properties.DistributionConfig;
+  const wp020Edge = templateFor(assembly, "edge-delivery").Resources.Distribution.Properties.DistributionConfig;
+  const addedEdge = edge.CacheBehaviors.filter(row => !wp020Edge.CacheBehaviors.some(old => old.PathPattern === row.PathPattern));
+  assert.deepEqual(addedEdge.map(row => row.PathPattern), ["/api/v1/bookshelves", "/api/v1/bookshelves/*"]);
+  for (const row of addedEdge) {
+    assert.deepEqual(row.AllowedMethods, ["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"]);
+    assert.deepEqual(row.CachedMethods, ["GET", "HEAD"]);
+    assert.equal(row.CachePolicyId, CACHING_DISABLED_POLICY_ID);
+    assert.equal(row.OriginRequestPolicyId, ALL_VIEWER_EXCEPT_HOST_HEADER_POLICY_ID);
+    assert.equal(row.TargetOriginId, "api");
+  }
+  assert.deepEqual(edge.CacheBehaviors.at(-1), wp020Edge.CacheBehaviors.at(-1));
+  assert.deepEqual(edge.Origins, wp020Edge.Origins);
+  assert.deepEqual(edge.WebACLId, wp020Edge.WebACLId);
+
+  const libraryArn = `arn:aws:dynamodb:${AUTH_REGION}:${AUTH_ACCOUNT}:table/${LIBRARY_TABLE}`;
+  const secret = `arn:aws:secretsmanager:${AUTH_REGION}:${AUTH_ACCOUNT}:secret:${LIBRARY_CURSOR_SECRET}-Sample`;
+  const identity = libraryRuntimePolicy(secret, WP021_BOOKSHELF_PHASE);
+  const boundary = libraryRuntimeBoundary(secret);
+  const shelfDelete = {
+    "dynamodb:LeadingKeys": ["USER#fixture"],
+    "dynamodb:Attributes": ["pk", "sk", "itemType", "contractVersion", "entityRevision", "isDefault"],
+    "dynamodb:EnclosingOperation": "TransactWriteItems",
+  };
+  assert.equal(decision(identity, "dynamodb:DeleteItem", libraryArn, shelfDelete), "allow");
+  assert.equal(decision(boundary, "dynamodb:DeleteItem", libraryArn, shelfDelete), "allow");
+  // Non-transactional DeleteItem and unapproved attributes remain denied.
+  assert.notEqual(decision(identity, "dynamodb:DeleteItem", libraryArn, { ...shelfDelete, "dynamodb:EnclosingOperation": undefined }), "allow");
+  assert.equal(decision(boundary, "dynamodb:DeleteItem", libraryArn, { ...shelfDelete, "dynamodb:EnclosingOperation": undefined }), "explicitDeny");
+  assert.notEqual(decision(identity, "dynamodb:DeleteItem", libraryArn, { ...shelfDelete, "dynamodb:Attributes": [...shelfDelete["dynamodb:Attributes"], "title"] }), "allow");
+
+  const prod = resolveEnvironmentConfig("prod", { SHELFSTATE_PROD_AWS_ACCOUNT_ID: AUTH_ACCOUNT });
+  assert.throws(() => createEnvironmentTopology(new App(), prod, { initializationPhase: WP021_BOOKSHELF_PHASE, initializationBindings: bindings }));
+  const modifyWp021 = (capability, change) => ({ stacks: wp021Assembly.stacks.map(artifact => {
+    const template = structuredClone(artifact.template);
+    if (template.Metadata.ShelfState.Capability === capability) change(template.Resources);
+    return { stackName: artifact.stackName, environment: artifact.environment, terminationProtection: artifact.terminationProtection, template };
+  }) });
+  assert.throws(() => validateWp021Assembly(modifyWp021("library-api", r => { r.LibraryDeleteBookshelfInvokePermission.Properties.SourceArn = "*"; }), config, bindings));
+  assert.throws(() => validateWp021Assembly(modifyWp021("edge-delivery", r => { r.Distribution.Properties.DistributionConfig.CacheBehaviors.shift(); }), config, bindings));
 });
 
 test("the versionable Library ZIP loads the handler and its pinned runtime dependencies in isolation", () => {

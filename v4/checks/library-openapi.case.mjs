@@ -6,6 +6,7 @@ import health from "../backend/health.cjs";
 import { createLibraryDomain } from "../backend/domain/library.mjs";
 import { BOOK_FIELDS, LIBRARY_LIMITS, decodeLibraryCommandJson } from "../backend/domain/library-schema.mjs";
 import { ACCOUNT_ROLES, ACCOUNT_STATUSES, FRESH_AUTH_MILLISECONDS, normalizeInvitationEmail } from "../contracts/identity-session.mjs";
+import { LIBRARY_ROUTES } from "../contracts/library-http.mjs";
 import { APPLICATION_ORIGIN, CALLBACK_PATH, CSRF_HEADER, CSRF_COOKIE, LOGIN_PATH, LOGOUT_PATH, SESSION_COOKIE } from "../contracts/oauth.mjs";
 
 const rootName = "./api.openapi.json";
@@ -95,6 +96,9 @@ test("the OpenAPI 3.1 documents parse, references resolve, and explicit route in
   assert.deepEqual(spec.servers, auth.servers);
   assert.deepEqual(spec.servers, [{ url: APPLICATION_ORIGIN }]);
   assert.deepEqual(new Set(Object.keys(spec.paths)), new Set([healthPath, ...Object.keys(auth.paths), ...Object.keys(applicationInventory)]));
+  const expectedLibraryRoutes = Object.entries(inventory).flatMap(([path, methods]) =>
+    methods.map((method) => `${method.toUpperCase()} ${path}`)).sort();
+  assert.deepEqual(Object.values(LIBRARY_ROUTES).sort(), expectedLibraryRoutes);
 
   const operationIds = new Set();
   for (const [path, definition] of Object.entries(spec.paths)) {

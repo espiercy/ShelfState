@@ -8,6 +8,8 @@ const sources = [
   "backend/auth/application-session.mjs",
   "backend/application/book-mutation.mjs", "backend/application/create-book.mjs",
   "backend/application/update-book.mjs", "backend/application/delete-book.mjs",
+  "backend/application/create-bookshelf.mjs", "backend/application/rename-bookshelf.mjs",
+  "backend/application/delete-bookshelf.mjs",
   "backend/domain/idempotency.mjs", "backend/domain/library.mjs", "backend/domain/library-schema.mjs",
   "backend/persistence/identity-account-repository.mjs", "backend/persistence/session-auth-repository.mjs",
   "backend/persistence/library-repository.mjs", "backend/persistence/library-cursor.mjs",

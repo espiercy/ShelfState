@@ -5,8 +5,8 @@ import { createLibraryRuntime } from "../backend/http/library-runtime.mjs";
 import { createIdentityAccountRepository } from "../backend/persistence/identity-account-repository.mjs";
 import { createSessionAuthRepository } from "../backend/persistence/session-auth-repository.mjs";
 import { createAccount, createSession, generateOpaqueIdentifier } from "../contracts/identity-session.mjs";
-import { BOOKS_PATH, LIBRARY_PATH } from "../contracts/library-http.mjs";
-import { libraryBookshelfKey, libraryPartitionKey } from "../contracts/library-persistence.mjs";
+import { BOOKS_PATH, BOOKSHELVES_PATH, LIBRARY_PATH } from "../contracts/library-http.mjs";
+import { libraryBookKey, libraryBookshelfKey, libraryPartitionKey } from "../contracts/library-persistence.mjs";
 import { APPLICATION_ORIGIN, CSRF_HEADER, SESSION_COOKIE } from "../contracts/oauth.mjs";
 import { createMemoryPort } from "./support/persistence-memory.mjs";
 
@@ -258,4 +258,212 @@ test("Library HTTP sanitizes SDK failures and validates the cursor secret before
   expectReply(await f.send("GET", LIBRARY_PATH), 429, "RATE_LIMITED");
   await assert.rejects(createLibraryRuntime({ ...f.bindings, readSecret: async () => "invalid" }), /cursor key/);
   await assert.rejects(createLibraryRuntime({ ...f.bindings, env: { ...env, SHELFSTATE_LIBRARY_CURSOR_SECRET_ARN: "other" } }), /bindings/);
+});
+
+test("Bookshelf HTTP supports full CRUD, rename, bounded delete/reassign, pagination, and over-threshold rejection", async () => {
+  const f = await fixture();
+  const missingId = randomUUID();
+  // Before initialization: collection endpoints return 409 LIBRARY_NOT_INITIALIZED; item endpoints return 404.
+  expectReply(await f.send("GET", BOOKSHELVES_PATH), 409, "LIBRARY_NOT_INITIALIZED");
+  expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-preinit" },
+    body: { expectedGeneration: randomUUID(), name: "Poetry" },
+  }), 409, "LIBRARY_NOT_INITIALIZED");
+  expectReply(await f.send("GET", `${BOOKSHELVES_PATH}/${missingId}`), 404, "RESOURCE_NOT_FOUND");
+  expectReply(await f.send("PATCH", `${BOOKSHELVES_PATH}/${missingId}`, {
+    body: { expectedGeneration: randomUUID(), expectedEntityRevision: 0, name: "Poetry" },
+  }), 404, "RESOURCE_NOT_FOUND");
+  expectReply(await f.send("POST", `${BOOKSHELVES_PATH}/${missingId}/delete`, {
+    headers: { "idempotency-key": "del-preinit" },
+    body: { expectedGeneration: randomUUID(), expectedEntityRevision: 0 },
+  }), 404, "RESOURCE_NOT_FOUND");
+
+  const { initial, shelf: defaultShelf, input: bookInput } = await f.initialize();
+  const gen = initial.generationId;
+
+  // Create bookshelf (201 + Location + trimmed name + idempotent replay + conflict).
+  const createRes = expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-create-1" },
+    body: { expectedGeneration: gen, name: "  Poetry  " },
+  }), 201);
+  const created = json(createRes);
+  const shelfLoc = `${BOOKSHELVES_PATH}/${created.item.id}`;
+  assert.equal(createRes.headers.Location, shelfLoc);
+  assert.equal(created.item.name, "Poetry");
+  assert.equal(created.item.isDefault, false);
+  assert.equal(created.item.entityRevision, 0);
+  assert.deepEqual(created.library, { generationId: gen, libraryRevision: 1 });
+  assert.equal(expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-create-1" },
+    body: { expectedGeneration: gen, name: "Poetry" },
+  }), 201).body, createRes.body);
+  expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-create-1" },
+    body: { expectedGeneration: gen, name: "Different" },
+  }), 409, "IDEMPOTENCY_CONFLICT");
+
+  // Duplicate normalized name conflicts.
+  expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-create-dup" },
+    body: { expectedGeneration: gen, name: "  POETRY " },
+  }), 409, "BOOKSHELF_NAME_CONFLICT");
+
+  // GET single bookshelf + paged list across second runtime instance.
+  assert.deepEqual(json(expectReply(await f.send("GET", shelfLoc), 200)), created);
+  const page1 = json(expectReply(await f.send("GET", BOOKSHELVES_PATH, { query: "limit=1" }), 200));
+  assert.equal(page1.items.length, 1);
+  assert.ok(page1.nextCursor);
+  const secondRuntime = await createLibraryRuntime(f.bindings);
+  const page2 = json(expectReply(await f.send("GET", BOOKSHELVES_PATH,
+    { query: "limit=1&cursor=" + encodeURIComponent(page1.nextCursor) }, secondRuntime), 200));
+  assert.equal(page2.items.length, 1);
+  assert.deepEqual(new Set([page1.items[0].id, page2.items[0].id]), new Set([defaultShelf.id, created.item.id]));
+  expectReply(await f.send("GET", BOOKS_PATH, { query: "limit=1&cursor=" + encodeURIComponent(page1.nextCursor) }), 400, "INVALID_CURSOR");
+
+  // Rename non-default shelf + default shelf protection + duplicate conflict.
+  expectReply(await f.send("PATCH", `${BOOKSHELVES_PATH}/${defaultShelf.id}`, {
+    body: { expectedGeneration: gen, expectedEntityRevision: 0, name: "Changed" },
+  }), 409, "DEFAULT_BOOKSHELF_PROTECTED");
+  expectReply(await f.send("PATCH", shelfLoc, {
+    body: { expectedGeneration: gen, expectedEntityRevision: 0, name: "  my library " },
+  }), 409, "BOOKSHELF_NAME_CONFLICT");
+  const renamed = json(expectReply(await f.send("PATCH", shelfLoc, {
+    body: { expectedGeneration: gen, expectedEntityRevision: 0, name: "  Classic Poetry  " },
+  }), 200));
+  assert.equal(renamed.item.name, "Classic Poetry");
+  assert.equal(renamed.item.entityRevision, 1);
+  assert.equal(renamed.library.libraryRevision, 2);
+
+  // Create a book on the non-default shelf, then delete the shelf atomically (reassigns book to default).
+  const bookRes = json(expectReply(await f.post({ ...bookInput, bookshelfId: created.item.id },
+    { headers: { "idempotency-key": "book-on-poetry" } }), 201));
+  assert.equal(bookRes.library.libraryRevision, 3);
+  expectReply(await f.send("POST", `${BOOKSHELVES_PATH}/${defaultShelf.id}/delete`, {
+    headers: { "idempotency-key": "del-default" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 0 },
+  }), 409, "DEFAULT_BOOKSHELF_PROTECTED");
+  const delRes = expectReply(await f.send("POST", `${shelfLoc}/delete`, {
+    headers: { "idempotency-key": "del-poetry" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 1 },
+  }), 200);
+  const deleted = json(delRes);
+  assert.deepEqual(deleted, {
+    library: { generationId: gen, libraryRevision: 4 },
+    deletedBookshelfId: created.item.id,
+    destinationBookshelfId: defaultShelf.id,
+    reassignedBookCount: 1,
+  });
+  // Idempotent replay returns identical 200 BookshelfDeletion.
+  assert.equal(expectReply(await f.send("POST", `${shelfLoc}/delete`, {
+    headers: { "idempotency-key": "del-poetry" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 1 },
+  }), 200).body, delRes.body);
+  expectReply(await f.send("GET", shelfLoc), 404, "RESOURCE_NOT_FOUND");
+  const movedBook = json(expectReply(await f.send("GET", `${BOOKS_PATH}/${bookRes.item.id}`), 200));
+  assert.equal(movedBook.item.bookshelfId, defaultShelf.id);
+  assert.equal(movedBook.item.entityRevision, 1);
+
+  // Over-threshold (97 Books) returns 409 STRUCTURAL_OPERATION_UNAVAILABLE with zero partial writes.
+  const largeShelf = json(expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "shelf-large" },
+    body: { expectedGeneration: gen, name: "Large Shelf" },
+  }), 201)).item;
+  const pk = libraryPartitionKey(f.owner.userId);
+  const nowIso = new Date().toISOString();
+  for (let i = 0; i < 97; i++) {
+    const bid = randomUUID();
+    await f.execute("PutItem", {
+      TableName: table, ConditionExpression: "attribute_not_exists(#pk)",
+      Item: {
+        pk, sk: libraryBookKey(gen, bid), itemType: "Book", contractVersion: 1, generationId: gen,
+        id: bid, entityRevision: 0, createdAt: nowIso, updatedAt: nowIso,
+        title: `Book ${i}`, author: "Author", pages: 10, progress: 0, status: "not-started",
+        classification: "", category: "", isbn: "", notes: "", startDate: null, endDate: null,
+        bookshelfId: largeShelf.id,
+      },
+    });
+  }
+  const beforeOver = structuredClone(f.items);
+  expectReply(await f.send("POST", `${BOOKSHELVES_PATH}/${largeShelf.id}/delete`, {
+    headers: { "idempotency-key": "del-large" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 0 },
+  }), 409, "STRUCTURAL_OPERATION_UNAVAILABLE");
+  assert.deepEqual(f.items, beforeOver);
+});
+
+test("Bookshelf HTTP enforces Origin, CSRF, auth, path validation, non-disclosing 404, and in-progress retry", async () => {
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let hold = false;
+  const f = await fixture({ async intercept(operation, input, execute) {
+    if (hold && operation === "TransactWriteItems" && input.TransactItems[0].Put?.Item.itemType === "Idempotency") {
+      hold = false;
+      reached.resolve();
+      await release.promise;
+    }
+    return execute(operation, input);
+  } });
+  const { initial } = await f.initialize();
+  const gen = initial.generationId;
+  const other = await f.createUser();
+  const created = json(expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "sec-shelf" },
+    body: { expectedGeneration: gen, name: "Owned Shelf" },
+  }), 201)).item;
+  const shelfLoc = `${BOOKSHELVES_PATH}/${created.id}`;
+
+  // Origin & CSRF enforced on all 3 bookshelf mutations.
+  for (const [method, path, body, extraHeaders] of [
+    ["POST", BOOKSHELVES_PATH, { expectedGeneration: gen, name: "Blocked" }, { "idempotency-key": "k1" }],
+    ["PATCH", shelfLoc, { expectedGeneration: gen, expectedEntityRevision: 0, name: "Blocked" }, {}],
+    ["POST", `${shelfLoc}/delete`, { expectedGeneration: gen, expectedEntityRevision: 0 }, { "idempotency-key": "k2" }],
+  ]) {
+    expectReply(await f.send(method, path, { body, headers: { ...extraHeaders, origin: "https://evil.example" } }), 403, "REQUEST_FORBIDDEN");
+    expectReply(await f.send(method, path, { body, headers: { ...extraHeaders, [CSRF_HEADER]: other.csrfToken } }), 403, "REQUEST_FORBIDDEN");
+    expectReply(await f.send(method, path, { body, cookies: [], headers: extraHeaders }), 401, "AUTH_REQUIRED");
+  }
+
+  // Cross-owner isolation (non-disclosing 404) & malformed path/body rejections.
+  expectReply(await f.send("GET", shelfLoc, { user: other }), 404, "RESOURCE_NOT_FOUND");
+  expectReply(await f.send("PATCH", shelfLoc, { user: other, body: { expectedGeneration: gen, expectedEntityRevision: 0, name: "X" } }), 404, "RESOURCE_NOT_FOUND");
+  expectReply(await f.send("POST", `${shelfLoc}/delete`, { user: other, headers: { "idempotency-key": "other-del" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 0 } }), 404, "RESOURCE_NOT_FOUND");
+  for (const [method, path] of [
+    ["POST", `${BOOKSHELVES_PATH}//delete`],
+    ["POST", `${BOOKSHELVES_PATH}/${created.id}/extra/delete`],
+    ["GET", `${shelfLoc}/delete`],
+    ["DELETE", shelfLoc],
+  ]) {
+    expectReply(await f.send(method, path), 404, "RESOURCE_NOT_FOUND");
+  }
+  expectReply(await f.send("GET", `${BOOKSHELVES_PATH}/not-a-uuid`), 400, "INVALID_REQUEST");
+  expectReply(await f.send("POST", BOOKSHELVES_PATH, {
+    headers: { "idempotency-key": "bad-ct", "content-type": "text/plain" },
+    body: JSON.stringify({ expectedGeneration: gen, name: "Plain" }),
+  }), 415, "UNSUPPORTED_MEDIA_TYPE");
+  expectReply(await f.send("POST", `${shelfLoc}/delete`, {
+    headers: { "idempotency-key": "override-dest" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 0, destinationBookshelfId: created.id },
+  }), 400, "INVALID_REQUEST");
+  expectReply(await f.send("POST", `${shelfLoc}/delete`, {
+    headers: {},
+    body: { expectedGeneration: gen, expectedEntityRevision: 0 },
+  }), 400, "INVALID_REQUEST");
+
+  // Matching pending bookshelf delete returns 409 LIBRARY_BUSY with Retry-After: 1, then replays 200.
+  hold = true;
+  const delReq = () => f.send("POST", `${shelfLoc}/delete`, {
+    headers: { "idempotency-key": "concurrent-del" },
+    body: { expectedGeneration: gen, expectedEntityRevision: 0 },
+  });
+  const first = delReq();
+  try {
+    await Promise.race([reached.promise, first.then(r => assert.fail(r.body))]);
+    const busy = expectReply(await delReq(), 409, "LIBRARY_BUSY");
+    assert.equal(busy.headers["Retry-After"], "1");
+  } finally {
+    release.resolve();
+  }
+  const done = expectReply(await first, 200);
+  assert.equal(expectReply(await delReq(), 200).body, done.body);
 });

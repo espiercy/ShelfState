@@ -28,15 +28,59 @@ Detailed package rules remain in
 | WP-019 | **Complete and accepted by the owner.** See the [real-DynamoDB acceptance record](#wp-019-final-human-acceptance). |
 | WP-020 | **Complete and accepted by the owner.** API and edge stacks reached `UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` is `Deployed`, authenticated `LibraryRuntimeRole` DynamoDB access, `LibraryCursorSecret` retrieval, cross-instance cursor-key continuity, CRUD/move/idempotency/conflict/isolation checks, and exact-key synthetic cleanup passed. See the [WP-020 deployment and live verification checkpoint](#wp-020-deployment-and-live-verification-checkpoint). |
 | WP-021 | **Complete and accepted by the owner.** Bookshelf CRUD and bounded atomic structural delete (`0–96` Books in place, `409 STRUCTURAL_OPERATION_UNAVAILABLE` at `97+`) were implemented across Slices 1–3 (`56fe8e56`, `bb91df1c`, `63e8a988`), deployed to dev API and Edge (`UPDATE_COMPLETE`, CloudFront `E12TCUGJF32BOD` `Deployed`), and verified live (`23/23` checks, `0` WARN/ERROR log streams, `213` synthetic rows deleted, `0` remaining). See the [WP-021 Bookshelf CRUD and bounded structural delete checkpoint](#wp-021-bookshelf-crud-and-bounded-structural-delete-checkpoint). |
+| WP-022 | **Complete and accepted by the owner.** Real-DynamoDB concurrency qualification passed `33/33` scenario executions (`--seed wp022-20261228-r3 --repeats 3`) across direct DynamoDB and deployed dev API/Edge (`583` RCU / `1,013` WCU direct SDK, `117` HTTP requests, `0` `429`, `0` WARN/ERROR log streams, `0` Lambda errors/throttles, `414` synthetic rows deleted, `0` remaining, `$0.00/month` fixed recurring delta). See the [WP-022 real-DynamoDB concurrency qualification checkpoint](#wp-022-real-dynamodb-concurrency-qualification-checkpoint). |
 | Current AWS authority | Both caller windows are CLOSED. West v14, WestEdge v15, and East v6 are the steady-state defaults. |
 
 ## Active package
 
 | Field | Current state |
 |---|---|
-| Active package | None active — [WP-021 — Bookshelf CRUD and bounded structural delete](V4_IMPLEMENTATION_PLAN.md#wp-021--bookshelf-crud-and-bounded-structural-delete) is complete and accepted by the owner; next planned package is [WP-022 — Real-DynamoDB concurrency qualification](V4_IMPLEMENTATION_PLAN.md#wp-022--real-dynamodb-concurrency-qualification) (not started). See the [WP-021 Bookshelf CRUD and bounded structural delete checkpoint](#wp-021-bookshelf-crud-and-bounded-structural-delete-checkpoint). |
-| Repository baseline | WP-021 local Slices 1–3 committed at `56fe8e56`, `bb91df1c`, and `63e8a988`. WP-020 local baseline (`4b97e11`), authority redesign (`69aeac8`), Library infrastructure (`661dbea`), Library domain rules (`2df70cf`), and WP-012 identity integration (`72eb1f4`) remain preserved. |
+| Active package | None active — [WP-022 — Real-DynamoDB concurrency qualification](V4_IMPLEMENTATION_PLAN.md#wp-022--real-dynamodb-concurrency-qualification) is complete and accepted by the owner; next planned package is [WP-023 — V4 frontend shell and authenticated bootstrap](V4_IMPLEMENTATION_PLAN.md#wp-023--v4-frontend-shell-and-authenticated-bootstrap) (not started). See the [WP-022 real-DynamoDB concurrency qualification checkpoint](#wp-022-real-dynamodb-concurrency-qualification-checkpoint). |
+| Repository baseline | WP-022 Slice 1 qualification harness committed at `47c8636`; contract-reservation allowlist fix committed at `1d086d5`. WP-021 local Slices 1–3 (`56fe8e56`, `bb91df1c`, `63e8a988`), WP-020 local baseline (`4b97e11`), authority redesign (`69aeac8`), Library infrastructure (`661dbea`), Library domain rules (`2df70cf`), and WP-012 identity integration (`72eb1f4`) remain preserved. |
 | Development AWS | Library persistence stack `CREATE_COMPLETE`; API (`shelfstate-v4-dev-library-api`, WP-021), Cognito, and edge (`shelfstate-v4-dev-edge-delivery`, WP-021, CloudFront `E12TCUGJF32BOD` `Deployed`) stacks `UPDATE_COMPLETE`. `AuthBoundary` is v5; `ShelfStateV4DevLibraryBoundary` is attached to `shelfstate-v4-dev-library-api`; `LibraryCursorSecret` (`...-uJxBN0`) is retained. |
+
+## WP-022 real-DynamoDB concurrency qualification checkpoint
+
+WP-022 qualified the complete synchronous Library path against actual DynamoDB semantics and the deployed dev API/Edge
+on 2026-12-28 with zero stack deployments, zero IAM/caller-window mutations, and `$0.00/month` fixed recurring cost
+delta, and is accepted by the owner:
+
+- **Slice 1 — Local Qualification Harness & Offline Verification (`47c8636c1e5ee049c2e3a5cd134c75a2315e02fc`):**
+  - Added [qualify-library-concurrency.mjs](../v4/scripts/qualify-library-concurrency.mjs) implementing all 11 WP-022
+    scenarios (`S01`–`S11`) across direct repository (`DynamoDBDocumentClient` with `ReturnConsumedCapacity: "TOTAL"`,
+    `finalizeRequest` dispatch-overlap middleware, and 2-party write barriers) and deployed HTTP/Edge client
+    (`>= 1250 ms` sequential spacing, `>= 2500 ms` pre-race pause, max-2 concurrent burst cap, `429` failure guard,
+    `API-008`/`API-009` error-envelope sanitization checks), supporting `--repeats`, deterministic `--seed`,
+    fault injection (lost-response suppression and partial staging), final-state invariant auditing, CloudWatch
+    WARN/ERROR + DynamoDB/Lambda metrics audit, and resumable conditional exact-key cleanup (`--cleanup-development`).
+  - Added credential-free [library-concurrency-qualification.case.mjs](../v4/checks/library-concurrency-qualification.case.mjs)
+    wired into `test:persistence` / `verify` in [package.json](../v4/package.json). Passed full `corepack npm run verify`
+    under Node.js 24.13.0 / npm 11.6.2 and independent remediation closure (`APPROVE`, `0` remaining findings; `9/9`
+    harness tests, `111/111` `test:persistence`, `9/9` `test`, `21/21` `test:contract`).
+- **Slice 2 — Live Real-DynamoDB & Deployed Dev API Qualification (`us-west-2`, account `710058944513`):**
+  - Executed `--execute-development` against `shelfstate-v4-dev-library` and `https://dev.shelfstate.codecorax.com`
+    (plus direct API `k5w1uhxlp4`) with `--seed wp022-20261228-r3 --repeats 3` (`17:34:02Z`–`17:37:42Z`, `3m 48s`).
+  - **Result:** `PASS` — **`33/33` scenario executions passed** (`3/3` repeats × `11/11` scenarios: parallel write/read
+    matrix, stale generation + current entity revision `409 STALE_GENERATION`, current generation + stale entity revision
+    `409 STALE_ENTITY_REVISION`, lost-response recovery & expired-claim replacement, lease expiry/takeover & live fence
+    `409 LIBRARY_BUSY`, stale worker activation & competing activation delivery recovery, partial staging rejection,
+    HTTP & repo shelf-name collision races, structural delete vs. Book update race & 97-Book `409
+    STRUCTURAL_OPERATION_UNAVAILABLE` with zero partial writes, Edge/Direct cross-owner `404` & `400 INVALID_CURSOR`
+    probes, and coherent pagination / whole-snapshot recovery during mid-read activation). Every competing race proved
+    real DynamoDB request overlap (`overlap: true`, `distinctIds: true`), and all `6/6` synthetic owner invariant
+    audits passed.
+  - **Measured capacity & latency:** Direct SDK recorded `1,334` operations, **`583` RCU** (`Query` `183`, `GetItem`
+    `400`), **`1,013` WCU** (`PutItem` `349`, `TransactWriteItems` `220` across `69` transactions with `18` cancellations
+    — `13` `ConditionalCheckFailed` and `14` `TransactionConflict` item codes — `UpdateItem` `30`, `DeleteItem` `414`);
+    deployed HTTP/Edge recorded **`117` requests** (`min 92.11 ms`, **`avg 273.31 ms`**, **`p95 491.57 ms`**,
+    `max 1711.81 ms`, **`0` `429 RATE_LIMITED`**).
+  - **CloudWatch & exact-key cleanup:** `/aws/lambda/shelfstate-v4-dev-library-api` recorded **`0` WARN/ERROR events**
+    and **`0` log streams** (`logStreams: []`); `AWS/Lambda` recorded **`0` errors**, **`0` throttles**, and
+    `ConcurrentExecutions` max `2`; `AWS/DynamoDB` window totals recorded `758` RCU, `1,061` WCU, and `12`
+    `TransactionConflict`. Conditional exact-key cleanup deleted **`414` synthetic rows** (`402` library, `6`
+    session-auth, `6` identity-account), and strongly consistent readbacks verified **`0` remaining rows** across all
+    three tables. Private out-of-repo NDJSON journal SHA-256:
+    `1e93854c76775ed06269137c3d93ed574178422a9c5a5d8739bb7945d5ad3ba9`.
 
 ## WP-021 Bookshelf CRUD and bounded structural delete checkpoint
 

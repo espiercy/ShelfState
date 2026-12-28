@@ -10,7 +10,7 @@ const contractDirectory = path.resolve(testDirectory, "../contracts");
 test("only approved V4 contracts occupy the reserved contract area", async () => {
   const entries = await readdir(contractDirectory);
   assert.deepEqual(entries.sort(), [
-    ".gitkeep", "api.openapi.json", "cognito-login.mjs", "identity-session.mjs", "library-persistence.mjs",
-    "oauth.mjs", "oauth.openapi.json",
+    ".gitkeep", "api.openapi.json", "cognito-login.mjs", "identity-session.mjs", "library-http.mjs",
+    "library-persistence.mjs", "oauth.mjs", "oauth.openapi.json",
   ]);
 });
